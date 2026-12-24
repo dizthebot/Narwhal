@@ -332,6 +332,16 @@ PAGES: tuple[Page, ...] = (
                     ),
                 ),
                 (
+                    "roll",
+                    _list(
+                        SSH_ONLY.format(name="roll"),
+                        "Requires the fleet file and a run record with `discover`, `images`, "
+                        "`roles`, `fleet-limits`, and `router-start` passed.",
+                        "`--deadline` is positive and at most 86400, `--timeout` is positive, "
+                        "and `--stop-after` is at least 2.",
+                    ),
+                ),
+                (
                     "discover",
                     SSH_ONLY.format(name="discover")
                     + " `--out` must not exist, and `--config` must not contain the generated "
@@ -411,6 +421,10 @@ PAGES: tuple[Page, ...] = (
                         _links("narwhal deploy", "fabric"),
                         "Size the KV budget of each cache group and qualify the edges between "
                         "engine hosts.",
+                    ),
+                    (
+                        _links("narwhal deploy", "roll"),
+                        "Update a running fleet to `spec.engines.image` one engine at a time.",
                     ),
                     (
                         _links("narwhal deploy", "shell"),
@@ -706,8 +720,11 @@ PAGES: tuple[Page, ...] = (
                         "`--calibrate-first-token` rejects `--evidence-out`, `--verify-evidence`, "
                         "`--ring`, `--no-kv` and a `--repeats` other than 1.",
                         "`--input-tokens`, `--calibration-out`, `--calibration-base`, "
-                        "`--pairs-with`, `--router-url`, `--observation-timeout-s` and a "
-                        "`--samples` other than 10 require `--calibrate-first-token`.",
+                        "`--calibration-builds-into`, `--pairs-with`, `--router-url`, "
+                        "`--observation-timeout-s` and a `--samples` other than 10 require "
+                        "`--calibrate-first-token`.",
+                        "`--calibration-builds-into` names an existing first-token calibration "
+                        "file.",
                         "`--input-tokens` lists distinct positive counts. `--samples` is at "
                         "least 1.",
                         "`--observation-timeout-s` is above `engine.first_token_timeout_s` and at "

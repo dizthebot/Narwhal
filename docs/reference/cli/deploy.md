@@ -27,6 +27,7 @@ The remaining subcommands apply to SSH hosts only:
 | [`cache-groups`](#narwhal-deploy-cache-groups) | Group the engine roles into cache-equivalence groups. |
 | [`discover`](#narwhal-deploy-discover) | Inspect GPUs, engine image, and checkpoint across all hosts. |
 | [`fabric`](#narwhal-deploy-fabric) | Size the KV budget of each cache group and qualify the edges between engine hosts. |
+| [`roll`](#narwhal-deploy-roll) | Update a running fleet to `spec.engines.image` one engine at a time. |
 | [`shell`](#narwhal-deploy-shell) | Open an interactive shell on the host of a role. |
 | [`transfer-measure`](#narwhal-deploy-transfer-measure) | Measure the KV handoffs of the engines whose backend sizes its fabric budget from them. |
 | [`tunnel`](#narwhal-deploy-tunnel) | Forward loopback ports of the workstation to the host of a role. |
@@ -226,6 +227,30 @@ narwhal deploy down [-h] [--format {text,json}] [--fleet FILE] [--namespace NAME
 - `--timeout` applies with `--target kubernetes` only and is positive.
 - `--delete` applies with `--target kubernetes` and `--target local`.
 - With `--target local`, `--delete` refuses a run directory whose fleet file is not a local fleet. It also refuses a run directory with no started fleet that contains a file `init` did not write.
+
+## `narwhal deploy roll`
+
+Upgrade a running SSH fleet to spec.engines.image one engine at a time while traffic continues.
+
+```text
+narwhal deploy roll [-h] [--format {text,json}] [--fleet FILE] [--run RUN]
+                    [--target {ssh,kubernetes,local}] [--deadline SECONDS] [--timeout SECONDS]
+                    [--stop-after N]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--format` | `text` or `json` | `text` | Output format. `json` prints one command result document on stdout and all other output on stderr. |
+| `--fleet` | path | narwhal-fleet.yaml | Fleet file, a NarwhalFleet manifest in YAML. |
+| `--run` | path | .narwhal/runs/NAME, where NAME is spec.ssh.monitoring.fleetName | Run directory of the deployment. |
+| `--target` | `ssh`, `kubernetes` or `local` | `ssh` | Target of the fleet. |
+| `--deadline` | float | 300 | Drain deadline in seconds per engine or calibration peer. |
+| `--timeout` | float | 600 | Timeout in seconds for each router request or drain wait. |
+| `--stop-after` | integer | | Engines to upgrade before pausing without promotion, at least 2. |
+
+- `roll` applies to SSH hosts only.
+- Requires the fleet file and a run record with `discover`, `images`, `roles`, `fleet-limits`, and `router-start` passed.
+- `--deadline` is positive and at most 86400, `--timeout` is positive, and `--stop-after` is at least 2.
 
 ## `narwhal deploy discover`
 
