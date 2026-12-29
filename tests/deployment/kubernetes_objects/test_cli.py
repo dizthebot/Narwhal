@@ -367,6 +367,140 @@ def test_fleet_request_returns_the_controllers_result_document(session, kubectl,
     assert (request.verb, request.engines, document) == ("drain", ("n2",), {"outcome": "drained"})
 
 
+def test_fleet_request_carries_join_entry_to_the_controller(session, kubectl, fleet_document):
+    entry = {"iid": "n3", "url": "http://n3:8000", "role": "decode"}
+    serve_fleet_request(kubectl, fleet_document, result='{"outcome": "ok"}')
+
+    request, document = session.fleet_request("join", [], None, 60, entry=entry)
+
+    sent = json.loads(kubectl.patched[-1]["narwhal-inference.com/fleet-request"])
+    assert (request.verb, request.entry, document) == ("join", entry, {"outcome": "ok"})
+    assert sent["entry"] == entry
+
+
+@pytest.mark.parametrize(
+    ("error", "entry"),
+    [
+        (
+            "narwhal-inference.com/fleet-request holds only nonce, verb, engines and deadlineS",
+            {"iid": "n3", "url": "http://n3:8000"},
+        ),
+        (
+            "narwhal-inference.com/fleet-request: verb must be one of status, drain, readmit, "
+            "reset, not 'join'",
+            None,
+        ),
+    ],
+    ids=["entry-field-rejected", "join-verb-rejected"],
+)
+def test_fleet_request_names_required_controller_release_when_older_controller_rejects_join(
+    session, kubectl, fleet_document, error, entry
+):
+    serve_fleet_request(kubectl, fleet_document, error=error)
+    engines = [] if entry is not None else ["n3"]
+
+    with pytest.raises(cli.FleetRequestError, match=r"release 0\.66\.0 or newer"):
+        session.fleet_request("join", engines, None, 60, entry=entry)
+
+
+def test_fleet_request_carries_remove_and_names_release_on_older_controller(
+    session, kubectl, fleet_document
+):
+    serve_fleet_request(kubectl, fleet_document, result='{"outcome": "ok"}')
+
+    request, document = session.fleet_request("remove", ["n2"], 120.0, 60)
+
+    sent = json.loads(kubectl.patched[-1]["narwhal-inference.com/fleet-request"])
+    assert (request.verb, request.engines, request.deadline_s, document) == (
+        "remove",
+        ("n2",),
+        120.0,
+        {"outcome": "ok"},
+    )
+    assert (sent["verb"], sent["engines"], sent["deadlineS"]) == ("remove", ["n2"], 120.0)
+
+    serve_fleet_request(
+        kubectl,
+        fleet_document,
+        error=(
+            "narwhal-inference.com/fleet-request: verb must be one of status, drain, readmit, "
+            "reset, not 'remove'"
+        ),
+    )
+    with pytest.raises(cli.FleetRequestError, match=r"release 0\.66\.0 or newer"):
+        session.fleet_request("remove", ["n2"], 120.0, 60)
+
+
+def test_fleet_request_carries_wave_drain_and_names_release_on_older_controller(
+    session, kubectl, fleet_document
+):
+    serve_fleet_request(kubectl, fleet_document, result='{"outcome": "ok", "wave": true}')
+
+    request, document = session.fleet_request("drain", [], 600.0, 60, wave=True)
+
+    sent = json.loads(kubectl.patched[-1]["narwhal-inference.com/fleet-request"])
+    assert (request.verb, request.engines, request.deadline_s, request.wave, document) == (
+        "drain",
+        (),
+        600.0,
+        True,
+        {"outcome": "ok", "wave": True},
+    )
+    assert (sent["verb"], sent["engines"], sent["deadlineS"], sent["wave"]) == (
+        "drain",
+        [],
+        600.0,
+        True,
+    )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "narwhal-inference.com/fleet-request holds only nonce, verb, engines and deadlineS",
+        "narwhal-inference.com/fleet-request holds only nonce, verb, engines, deadlineS and entry",
+    ],
+    ids=["without-entry", "with-entry"],
+)
+def test_fleet_request_wave_drain_names_release_on_older_controller(
+    session, kubectl, fleet_document, error
+):
+    serve_fleet_request(kubectl, fleet_document, error=error)
+    with pytest.raises(
+        cli.FleetRequestError,
+        match=r"does not support drain --wave.*release 0\.66\.0 or newer",
+    ):
+        session.fleet_request("drain", [], 600.0, 60, wave=True)
+
+
+def test_fleet_request_carries_restart_and_names_release_on_older_controller(
+    session, kubectl, fleet_document
+):
+    serve_fleet_request(kubectl, fleet_document, result='{"outcome": "ok"}')
+
+    request, document = session.fleet_request("restart", ["n2"], 120.0, 60)
+
+    sent = json.loads(kubectl.patched[-1]["narwhal-inference.com/fleet-request"])
+    assert (request.verb, request.engines, request.deadline_s, document) == (
+        "restart",
+        ("n2",),
+        120.0,
+        {"outcome": "ok"},
+    )
+    assert (sent["verb"], sent["engines"], sent["deadlineS"]) == ("restart", ["n2"], 120.0)
+
+    serve_fleet_request(
+        kubectl,
+        fleet_document,
+        error=(
+            "narwhal-inference.com/fleet-request: verb must be one of status, drain, readmit, "
+            "reset, not 'restart'"
+        ),
+    )
+    with pytest.raises(cli.FleetRequestError, match=r"release 0\.66\.0 or newer"):
+        session.fleet_request("restart", ["n2"], 120.0, 60)
+
+
 @pytest.mark.parametrize(
     ("answer", "cause"),
     [
@@ -392,3 +526,28 @@ def test_fleet_request_times_out_without_an_answer(session, kubectl, fleet_docum
         session.fleet_request("status", [], None, 3)
 
     assert error.value.timeout is True
+
+
+def test_fleet_request_carries_wait_and_names_release_on_older_controller(
+    session, kubectl, fleet_document
+):
+    serve_fleet_request(kubectl, fleet_document, result='{"outcome": "ok"}')
+
+    request, document = session.fleet_request("drain", ["n1"], 120.0, 60, wait=True)
+
+    sent = json.loads(kubectl.patched[-1]["narwhal-inference.com/fleet-request"])
+    assert request.wait is True
+    assert document == {"outcome": "ok"}
+    assert sent["wait"] is True
+
+    serve_fleet_request(
+        kubectl,
+        fleet_document,
+        error="narwhal-inference.com/fleet-request holds only nonce, verb, engines and deadlineS",
+    )
+    with pytest.raises(cli.FleetRequestError, match=r"drain --wait.*release 0\.66\.0 or newer"):
+        session.fleet_request("drain", ["n1"], 120.0, 60, wait=True)
+    with pytest.raises(
+        cli.FleetRequestError, match=r"drain --wave --wait.*release 0\.66\.0 or newer"
+    ):
+        session.fleet_request("drain", [], 120.0, 60, wave=True, wait=True)

@@ -1,4 +1,4 @@
-"""Validation of completion bodies and assembly of a streamed answer into one response."""
+"""Completion request validation and SSE stream reassembly."""
 
 from __future__ import annotations
 
@@ -12,17 +12,19 @@ from ..engines.stream import SseEvent
 from .media import DECODED_PIXELS, image_size, part_media, part_types
 
 _INTEGER_FIELDS = ("n", "best_of", "max_tokens", "max_completion_tokens")
+_STREAM_OPTION_FLAGS = ("include_usage", "continuous_usage_stats")
 MAX_INTEGER = 2**63 - 1
+MAX_TOKEN_ID = 2**64 - 1
 MEDIA_FIELDS = ("image_url", "video_url", "audio_url")
 INLINE_AUDIO = "WAV, FLAC, Ogg or MP3 audio in base64"
 VIDEO_SOURCE = "video_url in messages must be a web URL from a host in serving.media_domains"
-# Stricter than URL parsers, so that the engine cannot read another host from the same text.
+# Match stricter syntax than standard URL parsers so engines cannot parse a different host.
 _WEB_URL = re.compile(r"https?://([a-z0-9.-]+)(?::[0-9]+)?(?:[/?#][^\s\\]*)?", re.ASCII | re.I)
 UNCOUNTED_RENDER_FIELDS = ("truncate_prompt_tokens", "documents", "reasoning_effort")
 
 
 def output_cap(body: dict[str, Any]) -> int:
-    """Output token limit of a request body, or 0 when the body sets none."""
+    """Return the requested output token limit, or 0 when unset."""
     for name in ("max_completion_tokens", "max_tokens"):
         value = body.get(name)
         if isinstance(value, int) and not isinstance(value, bool) and value > 0:
@@ -41,18 +43,22 @@ def _multimodal(body: dict[str, Any]) -> bool:
 
 
 def cacheable_render(body: dict[str, Any]) -> bool:
-    """Whether the tokenized prompt of a body can be matched against the prefix caches."""
+    """Return True when prefix-cache lookup can match the tokenized prompt."""
     return not _multimodal(body) and all(
         body.get(field) is None for field in UNCOUNTED_RENDER_FIELDS
     )
 
 
 def one_prompt(prompt: list[Any]) -> bool:
-    """Whether a prompt array contains one prompt."""
+    """Return True when `prompt` holds a single string or one token-ID sequence."""
     if len(prompt) == 1 and isinstance(prompt[0], str):
         return True
     token_ids = prompt[0] if len(prompt) == 1 and isinstance(prompt[0], list) else prompt
-    return set(map(type, token_ids)) == {int}
+    return bool(
+        set(map(type, token_ids)) == {int}
+        and min(token_ids) >= 0
+        and max(token_ids) <= MAX_TOKEN_ID
+    )
 
 
 def _media_allowed(url: Any, domains: Sequence[str]) -> bool:
@@ -72,7 +78,7 @@ def _decoded(text: Any) -> bytes:
 
 
 def _mpeg_frame(header: bytes) -> bool:
-    """Whether 4 bytes are an MPEG audio frame header without reserved or invalid values."""
+    """Return True when `header` starts with a valid 4-byte MPEG audio frame header."""
     if len(header) < 4 or header[0] != 0xFF or header[1] & 0xE0 != 0xE0:
         return False
     version, layer = header[1] >> 3 & 3, header[1] >> 1 & 3
@@ -81,19 +87,19 @@ def _mpeg_frame(header: bytes) -> bool:
 
 
 def _plain_audio(data: bytes) -> bool:
-    """Whether data starts as a WAV, FLAC, Ogg or MP3 file."""
+    """Return True when `data` starts with a valid WAV, FLAC, Ogg, or MP3 header."""
     if data[:4] == b"OggS" or (data[:4] in (b"RIFF", b"RF64", b"BW64") and data[8:12] == b"WAVE"):
         return True
     start = 0
     if data[:3] == b"ID3" and len(data) >= 10:
-        # An ID3 tag can precede the audio. Its size is 4 bytes of 7 bits, plus any footer.
+        # ID3v2 stores tag length in four 7-bit synchsafe bytes, plus 10 bytes when footer bit is 1.
         size = sum((b & 0x7F) << 7 * (3 - i) for i, b in enumerate(data[6:10]))
         start = 10 + size + (10 if data[5] & 0x10 else 0)
     return data[start : start + 4] == b"fLaC" or _mpeg_frame(data[start : start + 4])
 
 
 def _inline_error(name: str, value: Any) -> str | None:
-    """Message for inline audio in another format or inline video, or None."""
+    """Validate an inline media field and return an error message, or None when valid."""
     if name == "input_audio":
         data = value.get("data") if isinstance(value, dict) else value
         kind = value.get("format") if isinstance(value, dict) else None
@@ -136,7 +142,7 @@ def _media_error(
             if kind is not None and (not isinstance(kind, str) or kind not in kinds):
                 shown = kind if isinstance(kind, str) else type(kind).__name__
                 return f"content part type '{shown[:40]}' in messages is not supported by {backend}"
-            # Engines read these fields whatever the type of the part.
+            # Engines read media fields on a content part regardless of its `type` field.
             audio = part.get("input_audio")
             if audio is not None and (problem := _inline_error("input_audio", audio)):
                 return problem
@@ -161,7 +167,7 @@ def completion_body_error(
     media_types: Sequence[str] = (),
     backend: str = "the backend",
 ) -> tuple[str, str | None] | None:
-    """Message and parameter of the first invalid field in a completion body, or None."""
+    """Validate a completion body and return `(message, field)` for the first error, or None."""
     if not isinstance(body, dict):
         return "the request body must be a JSON object", None
     model = body.get("model")
@@ -174,15 +180,24 @@ def completion_body_error(
         value = body.get(name)
         if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
             return f"{name} must be an integer", name
-        if value is not None and abs(value) > MAX_INTEGER:
+        if value is not None and value < 1:
+            return f"{name} must be at least 1", name
+        if value is not None and value > MAX_INTEGER:
             return f"{name} must fit in 64 bits", name
+    stream_options = body.get("stream_options")
+    if stream_options is not None:
+        if not isinstance(stream_options, dict):
+            return "stream_options must be an object", "stream_options"
+        for flag in _STREAM_OPTION_FLAGS:
+            if stream_options.get(flag) is not None and not isinstance(stream_options[flag], bool):
+                return f"stream_options.{flag} must be a boolean", "stream_options"
     prompt = body.get("prompt")
     if prompt is not None and not isinstance(prompt, str | list):
         return "prompt must be a string or an array", "prompt"
     if isinstance(prompt, list) and not one_prompt(prompt):
         return "prompt must contain one string or one array of token IDs", "prompt"
     embeds = body.get("prompt_embeds")
-    # OpenAI clients send an empty prompt with prompt_embeds.
+    # OpenAI clients send an empty `prompt` string alongside `prompt_embeds`.
     if embeds and (prompt or (isinstance(embeds, list) and len(embeds) > 1)):
         return "prompt_embeds must be the only prompt", "prompt_embeds"
     messages = body.get("messages")
@@ -193,12 +208,12 @@ def completion_body_error(
             return "every item in messages must be an object", "messages"
         if problem := _media_error(messages, media_domains, media_types, backend):
             return problem, "messages"
-    # Older vLLM servers let this field choose the decoder that reads inline audio.
+    # Older vLLM versions let this field override the decoder for inline audio.
     if body.get("media_io_kwargs") is not None:
         return "media_io_kwargs is not supported: engines read media with their own settings", (
             "media_io_kwargs"
         )
-    # The tokenize route doesn't take this field, so the router would count other media tokens.
+    # Engine tokenize endpoints ignore this field, so router token counts would miss overrides.
     if body.get("mm_processor_kwargs") is not None:
         return (
             "mm_processor_kwargs is not supported: engines process media with their own settings",
@@ -224,7 +239,7 @@ def completion_body_error(
 
 
 def prompt_token_count(payload: dict[str, Any]) -> int | None:
-    """Prompt token count that an engine reports in a stream frame, or None."""
+    """Extract the prompt token count reported in a stream frame, or return None."""
     choices = payload.get("choices")
     choice = choices[0] if isinstance(choices, list) and choices else None
     for found in (payload, choice if isinstance(choice, dict) else {}):
@@ -296,7 +311,7 @@ def _chat_delta(
 def reassemble(
     events: list[SseEvent], *, endpoint: str, choice_fields: tuple[str, ...] = ()
 ) -> dict[str, Any]:
-    """Non-streaming completion response built from the SSE events of the decode stream."""
+    """Build a non-streaming completion response from decode SSE events."""
     chat = endpoint == "/v1/chat/completions"
     merged: dict[str, Any] = {"index": 0, "finish_reason": "stop"}
     message: dict[str, Any] = {"role": "assistant", "content": None}

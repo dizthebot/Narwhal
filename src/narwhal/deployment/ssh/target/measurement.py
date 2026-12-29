@@ -25,6 +25,7 @@ from ...spec.inputs import (
 )
 from ...spec.role_env import read_environment
 from . import deployment as ssh_target
+from . import membership
 
 if TYPE_CHECKING:
     from .deployment import Deployment
@@ -38,13 +39,13 @@ _PUBLISHED_ATTEMPT = (
 
 
 class Measurement:
-    """Stage actions that measure the engines and build the fleet file of the routers."""
+    """Stage actions for engine measurement, profiling, calibration, and fleet limits."""
 
     def __init__(self, deployment: Deployment) -> None:
         self.deployment = deployment
 
     def cache_capture(self, context: StageContext) -> Outcome:
-        """Capture the cache layout of a live engine."""
+        """Capture the KV cache layout of a live engine."""
         role = context.instance
         launch = self.deployment.launch(context, role)
         self.deployment.step(
@@ -156,7 +157,7 @@ class Measurement:
         )
 
     def attest_capture(self, context: StageContext) -> Outcome:
-        """Capture the attestation of an engine and copy the published one to the run."""
+        """Capture an engine's attestation and copy the published artifact into the run."""
         role = context.instance
         launch = self.deployment.launch(context, role)
         quoted = shlex.quote(launch)
@@ -207,6 +208,8 @@ class Measurement:
 
     def profile(self, context: StageContext) -> None:
         """Profile the idle engines from the primary router host."""
+        if membership.profile_incremental(self.deployment, context):
+            return
         values = settings(self.deployment.env)
         work = self.deployment.remote(context)
         fleet = target_stages.profile_fleet(
@@ -238,6 +241,8 @@ class Measurement:
         work = self.deployment.remote(context)
         upload = {"fleet.json": source}
         earlier = target_stages.calibration_base(context, values, source)
+        if earlier is None and membership.calibrate_incremental(self.deployment, context):
+            return
         if earlier is not None:
             upload["calibration-base.json"] = earlier / "host" / "first-token-calibration.json"
         self.deployment.routers.router_step(
@@ -256,7 +261,7 @@ class Measurement:
         )
 
     def fleet_limits(self, context: StageContext) -> None:
-        """Write the fleet file with its limits and copy it to every router host."""
+        """Write `fleet.json` with calibrated limits and upload it to every router host."""
         values = settings(self.deployment.env)
         env, remote_dir, _ = self.deployment.package_of(context)
         routers = ssh_target.Topology(self.deployment).instances(ROUTER)
@@ -291,6 +296,6 @@ class Measurement:
         )
 
     def limits_path(self, context: StageContext) -> str:
-        """Path on the hosts of the fleet file written by fleet-limits."""
+        """Return the remote relative path to `fleet.json` from `fleet-limits`."""
         relative = context.outputs("fleet-limits").relative_to(context.run_directory)
         return f"runs/deploy/{context.run_id}/{relative}/fleet.json"

@@ -1,4 +1,4 @@
-"""Live profiling sweep across the engines of a fleet."""
+"""Live profiling sweep orchestrator across fleet engines."""
 
 from __future__ import annotations
 
@@ -56,14 +56,14 @@ PHASE_WAIT_S = 3600.0
 
 
 def device_key(spec: EngineSpec) -> str:
-    """Shared-device group of an engine, or a key of its own for a dedicated device."""
+    """Return `spec`'s shared-device group name, or a unique key on a dedicated device."""
     return spec.shared_device.group if spec.shared_device is not None else f"engine:{spec.iid}"
 
 
 def _profile_lanes(
     targets: list[EngineSpec], *, colocated: bool, paired: bool = False
 ) -> list[list[EngineSpec]]:
-    """Lanes of engines, profiled in order within a lane and concurrently across lanes."""
+    """Group `targets` into lanes that run sequentially within each lane and in parallel."""
     if colocated or (paired and any(spec.shared_device is not None for spec in targets)):
         return [list(targets)]
     if paired:
@@ -86,7 +86,7 @@ def pool_size(
     limits: dict[str, int] | None = None,
     targets: list[EngineSpec] | None = None,
 ) -> int:
-    """HTTP connections needed by the sweep at its largest decode cohort."""
+    """Compute the HTTP connection pool size required at peak decode concurrency."""
     limits = limits or {}
     largest = max(
         (
@@ -172,7 +172,7 @@ def _pair_roles(
     switched: set[str] | None = None,
     key: EngineKey | None = None,
 ) -> Callable[[Role], Awaitable[None]]:
-    """Callback that places an engine and its peer in the roles of a sweep phase."""
+    """Build an async callback that switches `spec` and `peer` into paired roles."""
     engine_key = key or EngineKey(cfg)
     control_limits = httpx.Limits(keepalive_expiry=dialect.keepalive_expiry_s)
 
@@ -205,6 +205,7 @@ def _lane_worker(
     observation_timeout_s: float | None,
     phases: Any,
     done: MutableSequence[str],
+    sweeps: Any = None,
 ) -> int:
     """Profile one lane in a worker process."""
     lane = run(
@@ -218,6 +219,7 @@ def _lane_worker(
         phases=phases,
         done=done,
         drain_checked=True,
+        sweeps=sweeps,
     )
     try:
         return asyncio.run(lane)
@@ -227,7 +229,7 @@ def _lane_worker(
 
 
 def _stand_in(phases: Any) -> None:
-    """Take the place of a finished lane at the phase barrier."""
+    """Wait at the phase barrier on behalf of a finished lane."""
     with contextlib.suppress(threading.BrokenBarrierError):
         while True:
             phases.wait(PHASE_WAIT_S)
@@ -265,8 +267,20 @@ async def _run_lanes_apart(
                 manager.Barrier(len(lanes)) if len({len(lane) for lane in lanes}) == 1 else None
             )
             done = manager.list()
+            shared_sweeps = manager.dict()
+            for lane in lanes:
+                for spec in lane:
+                    shared_sweeps[spec.iid] = {
+                        "stage": "queued",
+                        "completed": 0,
+                        "total": 1,
+                        "prefill_r2": None,
+                        "decode_mape": None,
+                    }
             total = sum(len(lane) for lane in lanes)
+            activity.set_engines_order([spec.iid for lane in lanes for spec in lane])
             activity.plan(total, lambda: len(done))
+            activity.set_sweep_reader(lambda: dict(shared_sweeps))
             try:
                 futures = [
                     loop.run_in_executor(
@@ -279,6 +293,7 @@ async def _run_lanes_apart(
                         observation_timeout_s,
                         phases,
                         done,
+                        shared_sweeps,
                     )
                     for lane_cfg, lane in zip(lane_cfgs, lanes, strict=True)
                 ]
@@ -341,8 +356,9 @@ async def run(
     router_url: str | None = None,
     no_router: bool = False,
     drain_checked: bool = False,
+    sweeps: Any = None,
 ) -> int:
-    """Profile the selected engines and write their profiles and the sample sidecar."""
+    """Profile the selected engines and write the profile store and sample sidecar."""
     activity = activity or ToolActivity("profiling")
     if observation_timeout_s is not None and (
         not math.isfinite(observation_timeout_s) or observation_timeout_s <= 0
@@ -408,6 +424,7 @@ async def run(
             colocated=colocated,
         )
     activity.use(used)
+    activity.set_engines_order([spec.iid for spec in targets])
     if split_lanes and len(lanes) > 1:
         return await _run_lanes_apart(
             cfg,
@@ -422,6 +439,18 @@ async def run(
             observation_timeout_s=observation_timeout_s,
             activity=activity,
         )
+    if sweeps is None:
+        sweeps = {
+            spec.iid: {
+                "stage": "queued",
+                "completed": 0,
+                "total": 1,
+                "prefill_r2": None,
+                "decode_mape": None,
+            }
+            for spec in targets
+        }
+        activity.set_sweep_reader(lambda: dict(sweeps))
     if done is None:
         done = []
         activity.plan(len(targets), lambda: len(done))
@@ -491,6 +520,7 @@ async def run(
             evidence_rows=evidence_rows,
             overwrite=overwrite,
             done=done,
+            sweeps=sweeps,
         )
 
         async def profile_lane(lane: list[EngineSpec]) -> None:
@@ -582,7 +612,7 @@ class ProfileRejected(RuntimeError):
         self.kept = kept
 
     def __reduce__(self) -> tuple[Any, ...]:
-        """Rebuild with the keyword arguments, as a lane process returns it to the parent."""
+        """Return a pickle tuple to reconstruct this exception across worker processes."""
         return (_rejection, (str(self), self.remeasure, self.kept))
 
 
@@ -594,12 +624,12 @@ def _rejection(
 
 REJECTED_REMEASUREMENTS = 2
 
-# A fit error up to this multiple of its limit is taken for measurement noise.
+# Retry a rejected profile when its fit errors stay within this multiple of their limits.
 REMEASURE_WITHIN = 2.0
 
 
 def _noise(profile: Profile, max_fit_mape: float, max_cv_mape: float) -> bool:
-    """Whether a rejected profile spans both decode axes with fit errors near their limits."""
+    """Return True when a rejected profile spans both decode axes with near-limit errors."""
     fit, cv = profile.decode_fit_mape, profile.decode_cv_mape
     return (
         profile.decode_min_requests != profile.decode_max_requests
@@ -614,7 +644,7 @@ def _noise(profile: Profile, max_fit_mape: float, max_cv_mape: float) -> bool:
 def attested_limits(
     limits: Mapping[str, int], launches: Mapping[str, dict], identity: EngineIdentityReader
 ) -> dict[str, int]:
-    """Sequence limit of each engine in a limits file, at most the limit in its attested launch."""
+    """Clamp per-engine sequence `limits` to each engine's attested launch limit."""
     bounded = dict(limits)
     for iid, launch in launches.items():
         attested = identity.sequence_limit({"launch": launch})
@@ -623,9 +653,42 @@ def attested_limits(
     return bounded
 
 
+def _prefill_r2(profile: Profile, engine_evidence: Mapping[str, Any]) -> float | None:
+    """Compute prefill curve R^2 from measured prefill samples, or return None."""
+    samples = engine_evidence.get("prefill") or engine_evidence.get("prefill_samples")
+    if not isinstance(samples, list) or len(samples) < 2:
+        return None
+    observed: list[float] = []
+    predicted: list[float] = []
+    for row in samples:
+        if isinstance(row, Mapping):
+            tokens = row.get("input_tokens")
+            actual = row.get("median_s", row.get("ttft_s"))
+        elif isinstance(row, (list, tuple)) and len(row) == 2:
+            tokens, actual = row[0], row[1]
+        else:
+            continue
+        if (
+            isinstance(tokens, (int, float))
+            and not isinstance(tokens, bool)
+            and isinstance(actual, (int, float))
+            and not isinstance(actual, bool)
+        ):
+            observed.append(float(actual))
+            predicted.append(profile.prefill_time(int(tokens)))
+    if len(observed) < 2:
+        return None
+    mean = sum(observed) / len(observed)
+    total = sum((y - mean) ** 2 for y in observed)
+    if total <= 0:
+        return None
+    residual = sum((y - y_hat) ** 2 for y, y_hat in zip(observed, predicted, strict=True))
+    return max(0.0, min(1.0, 1.0 - residual / total))
+
+
 @dataclass
 class _Profiler:
-    """State of one sweep and the steps that profile one engine."""
+    """Sweep state and per-engine measurement runner for a fleet profiling pass."""
 
     cfg: FleetConfig
     client: httpx.AsyncClient
@@ -649,15 +712,28 @@ class _Profiler:
     evidence_rows: dict[str, object]
     overwrite: bool
     done: MutableSequence[str]
+    sweeps: Any = None
 
     async def profile_engine(self, spec: EngineSpec, lane: list[EngineSpec]) -> None:
-        """Measure one engine and record its profile or its failure."""
+        """Measure `spec` and write its profile or failure record."""
+        if self.sweeps is not None:
+            self.sweeps[spec.iid] = {
+                "stage": "sweeping",
+                "completed": 0,
+                "total": 1,
+                "prefill_r2": None,
+                "decode_mape": None,
+            }
         rejected: list[str] = []
         kept: tuple[str, KeptPrefill] | None = None
         while True:
             try:
                 max_model_len, engine_sweep, engine_evidence = await self._engine_sweep(spec)
             except (ValueError, httpx.HTTPError) as exc:
+                if self.sweeps is not None:
+                    prev = dict(self.sweeps.get(spec.iid) or {})
+                    prev["stage"] = "failed"
+                    self.sweeps[spec.iid] = prev
                 if rejected:
                     earlier: dict[str, object] = {"rejected_measurements": list(rejected)}
                     await self._record_failure(spec, earlier, None, exc)
@@ -863,6 +939,10 @@ class _Profiler:
             engine_evidence["colocated_load"] = load.evidence()
         engine_evidence["error"] = f"{type(exc).__name__}: {exc}"
         self.evidence_rows[spec.iid] = engine_evidence
+        if self.sweeps is not None:
+            prev = dict(self.sweeps.get(spec.iid) or {})
+            prev["stage"] = "failed"
+            self.sweeps[spec.iid] = prev
         self.evidence_path.parent.mkdir(parents=True, exist_ok=True)
         mode = "x" if len(self.evidence_rows) == 1 and not self.overwrite else "w"
         with self.evidence_path.open(mode, encoding="utf-8") as output:
@@ -874,6 +954,14 @@ class _Profiler:
         engine_evidence["profile"] = asdict(profile)
         self.evidence_rows[spec.iid] = engine_evidence
         self.done.append(spec.iid)
+        if self.sweeps is not None:
+            self.sweeps[spec.iid] = {
+                "stage": "done",
+                "completed": 1,
+                "total": 1,
+                "prefill_r2": _prefill_r2(profile, engine_evidence),
+                "decode_mape": profile.decode_fit_mape,
+            }
         self.evidence_path.parent.mkdir(parents=True, exist_ok=True)
         first = len(self.evidence_rows) == 1
         if first and not self.overwrite:
@@ -900,7 +988,7 @@ class _Profiler:
 
 @dataclass
 class _Colocation:
-    """Shared-device neighbours and neighbour load of one target engine."""
+    """Shared-device peers and background load generator for one target engine."""
 
     group: str | None = None
     members: list[EngineSpec] = field(default_factory=list)
@@ -910,7 +998,7 @@ class _Colocation:
 
 
 class _KeptRoles:
-    """Context manager that restores the roles of the engines switched by the sweep."""
+    """Async context manager that restores any engine roles changed during a sweep."""
 
     def __init__(
         self,
@@ -932,7 +1020,7 @@ class _KeptRoles:
         self.error: str | None = None
 
     def control(self) -> httpx.AsyncClient:
-        """HTTP client for role control requests."""
+        """Open an authenticated HTTP client for engine role-control requests."""
         return self.key.client(
             timeout=self.cfg.health_timeout_s,
             limits=httpx.Limits(keepalive_expiry=self.keepalive_expiry_s),

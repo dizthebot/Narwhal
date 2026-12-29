@@ -1,13 +1,14 @@
-"""Services, listeners and pinned images of the monitoring stack."""
+"""Service definitions, listeners, and pinned container images for the monitoring stack."""
 
 from __future__ import annotations
 
 import ipaddress
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 GRAFANA_PORT = 3000
+RENDERER_PORT = 8081
 COMMAND_TIMEOUT_S = 10.0
 PROMETHEUS_IMAGE = (
     "prom/prometheus:v3.16.0"
@@ -25,27 +26,27 @@ RENDERER_IMAGE = (
 
 
 class StartupError(RuntimeError):
-    """Failure that stops the startup of the monitoring stack."""
+    """Error raised when the monitoring stack fails a startup check."""
 
     pass
 
 
 @dataclass(frozen=True)
 class Listener:
-    """Host and port that a service listens on."""
+    """Bind host and TCP port for a monitoring service."""
 
     host: str
     port: int
 
     @property
     def display(self) -> str:
-        """Listener as host:port, with an IPv6 host in brackets."""
+        """Host and port string, with brackets around an IPv6 address."""
         host = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
         return f"{host}:{self.port}"
 
     @property
     def authority(self) -> str:
-        """Authority that reaches the listener from this host."""
+        """Local host:port authority that connects to this listener."""
         host = self.host
         if host in {"", "0.0.0.0"}:
             host = "127.0.0.1"
@@ -57,13 +58,13 @@ class Listener:
 
     @property
     def url(self) -> str:
-        """HTTP URL that reaches the listener from this host."""
+        """Local HTTP URL that connects to this listener."""
         return f"http://{self.authority}"
 
 
 @dataclass(frozen=True)
 class Service:
-    """Stack service with its listener, pinned image and expected version."""
+    """Monitoring service with its listener, pinned image, and expected version."""
 
     name: str
     label: str
@@ -74,7 +75,7 @@ class Service:
 
 @dataclass(frozen=True)
 class Container:
-    """State of a service container read from Docker."""
+    """Docker container state and configured listener for a monitoring service."""
 
     cid: str
     image: str
@@ -89,7 +90,7 @@ _HOST_NAME = re.compile(
 
 
 def is_address(host: str) -> bool:
-    """Whether a host is an IP address."""
+    """Return True when `host` is a valid IPv4 or IPv6 address."""
     try:
         ipaddress.ip_address(host)
     except ValueError:
@@ -98,12 +99,12 @@ def is_address(host: str) -> bool:
 
 
 def bindable(host: str) -> bool:
-    """Whether a host is an IP address or a valid host name."""
+    """Return True when `host` is an IP address or a valid hostname."""
     return is_address(host) or _HOST_NAME.fullmatch(host) is not None
 
 
 def loopback(host: str) -> bool:
-    """Whether a host is localhost or a loopback address."""
+    """Return True when `host` is `localhost` or a loopback IP address."""
     if host == "localhost":
         return True
     try:
@@ -113,7 +114,7 @@ def loopback(host: str) -> bool:
 
 
 def parse_prometheus_listener(value: str) -> Listener:
-    """Listener parsed from the address:port value of Prometheus."""
+    """Parse and validate a `Listener` from a Prometheus `address:port` string."""
     raw = value.strip()
     if raw.startswith("["):
         end = raw.find("]")
@@ -142,7 +143,7 @@ DEFAULT_GRAFANA_BIND_ADDRESS = "127.0.0.1"
 
 
 def grafana_bind_host(value: str) -> str:
-    """Validated bind address of Grafana."""
+    """Validate and return the bind host for the Grafana server."""
     raw = value.strip()
     if not raw:
         raise StartupError("NARWHAL_GRAFANA_BIND_ADDRESS requires an address")
@@ -162,7 +163,7 @@ def grafana_bind_host(value: str) -> str:
 
 
 def configured_services(env: Mapping[str, str]) -> tuple[Service, Service]:
-    """Prometheus and Grafana services with the listeners set in the environment."""
+    """Build the Prometheus and Grafana `Service` definitions from `env`."""
     prometheus = parse_prometheus_listener(
         env.get("NARWHAL_PROMETHEUS_LISTEN_ADDRESS", DEFAULT_PROMETHEUS_LISTEN_ADDRESS)
     )
@@ -187,8 +188,36 @@ def configured_services(env: Mapping[str, str]) -> tuple[Service, Service]:
     )
 
 
+def renderer_listener(grafana: Listener) -> Listener:
+    """Derive the image-renderer `Listener` paired with `grafana`."""
+    host = Listener(grafana.host, RENDERER_PORT).authority.rpartition(":")[0].strip("[]")
+    return Listener(host, RENDERER_PORT)
+
+
+def renderer_service(grafana: Service) -> Service:
+    """Build the Grafana image-renderer `Service` paired with `grafana`."""
+    return Service(
+        "renderer",
+        "Grafana image renderer",
+        renderer_listener(grafana.listener),
+        RENDERER_IMAGE,
+        "",
+    )
+
+
+def stack_services(services: Sequence[Service]) -> tuple[Service, ...]:
+    """Return `services` plus the paired image renderer when Grafana is present."""
+    names = {service.name for service in services}
+    extra = [
+        renderer_service(service)
+        for service in services
+        if service.name == "grafana" and "renderer" not in names
+    ]
+    return (*services, *extra)
+
+
 def configured_listener(config: Mapping[str, object], service: str) -> str:
-    """Listener of a service in the configuration of a container, as host:port."""
+    """Extract the configured `host:port` listener for `service` from Docker `config`."""
     if service == "prometheus":
         command = config.get("Cmd")
         for value in command if isinstance(command, list) else []:
@@ -203,6 +232,12 @@ def configured_listener(config: Mapping[str, object], service: str) -> str:
         if "=" in str(item)
         for key, value in [str(item).split("=", 1)]
     }
+    if service == "renderer":
+        address = environment.get("SERVER_ADDR", f"127.0.0.1:{RENDERER_PORT}")
+        try:
+            return parse_prometheus_listener(address).display
+        except StartupError:
+            return ""
     host = environment.get("GF_SERVER_HTTP_ADDR", "127.0.0.1")
     try:
         port = int(environment.get("GF_SERVER_HTTP_PORT", GRAFANA_PORT))

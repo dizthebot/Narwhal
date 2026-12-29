@@ -8,11 +8,14 @@ import httpx
 import pytest
 
 from narwhal import command
+from narwhal.deployment.pipeline import run_record
+from narwhal.fleet import cli
 from narwhal.fleet.cli import relaunch_hint
 
 from .conftest import HOLDER, STANDBY, TOKEN
 
 DRAIN = "/narwhal/lifecycle/drain"
+JOIN = "/narwhal/engines"
 
 
 def test_status_prints_the_routers_the_members_and_the_lease(
@@ -56,11 +59,28 @@ def test_status_prints_next_build_for_engines_on_an_accepted_next_build(
 
 
 @pytest.mark.parametrize(
-    ("target", "named"),
-    [("ssh", "narwhal deploy run --run /runs/r1"), ("kubernetes", "Delete its engine pod")],
+    ("doc", "named"),
+    [
+        (
+            {"target": "ssh", "fleet": "narwhal-fleet.yaml", "run": "/runs/r1"},
+            "narwhal fleet restart d0 --fleet narwhal-fleet.yaml --run /runs/r1",
+        ),
+        (
+            {"target": "ssh", "run": "/runs/r1"},
+            "narwhal fleet restart d0.",
+        ),
+        (
+            {"target": "kubernetes", "run": "/runs/r1"},
+            "narwhal fleet restart d0 --target kubernetes",
+        ),
+        (
+            {"target": "local", "run": "/runs/dev"},
+            "narwhal deploy down --target local --run /runs/dev",
+        ),
+    ],
 )
-def test_relaunch_hint_names_what_restarts_the_engine_on_each_target(target, named):
-    assert named in relaunch_hint({"target": target, "run": "/runs/r1"}, "d0")
+def test_relaunch_hint_names_what_restarts_the_engine_on_each_target(doc, named):
+    assert named in relaunch_hint(doc, "d0")
 
 
 @pytest.mark.parametrize(
@@ -116,6 +136,796 @@ def test_a_drain_carries_the_control_token_and_reports_a_refusal_on_stderr(
     assert "engine_contract incomplete" in err
 
 
+def test_drain_wave_prints_503_warning_on_stderr_and_drains_all_members(
+    narwhal_fleet, fleet, monkeypatch, capsys
+):
+    monkeypatch.setenv("NARWHAL_ROUTER_TOKEN", TOKEN)
+
+    code = narwhal_fleet("drain", "--wave", "--deadline", "86400")
+
+    out, err = capsys.readouterr()
+    assert code == 0
+    assert "HTTP 503" in err
+    assert "until every engine rejoins placement" in err
+    assert f"drain p0 at {HOLDER}: ok" in out
+    assert f"drain d0 at {HOLDER}: ok" in out
+    assert fleet.sent[0][1] == {"wave": True, "deadline_s": 86400.0}
+
+
+def test_drain_wave_wait_exits_0_when_ready_to_stop_and_3_when_past_deadline(
+    narwhal_fleet, fleet, monkeypatch, capsys
+):
+    monkeypatch.setenv("NARWHAL_ROUTER_TOKEN", TOKEN)
+    monkeypatch.setattr(cli.actions, "POLL_SECONDS", 0.005)
+    fleet.wave_polls = 2
+
+    ok_code = narwhal_fleet("drain", "--wave", "--wait")
+    ok_out, ok_err = capsys.readouterr()
+
+    fleet.drains_to = "deadline_exceeded"
+    fleet.wave_polls = 1
+    degraded_code = narwhal_fleet("drain", "--wave", "--wait", "--format", "json")
+    degraded_out, degraded_err = capsys.readouterr()
+    degraded_result = json.loads(degraded_out)
+
+    assert ok_code == 0
+    assert "HTTP 503" in ok_err
+    assert f"drain p0 at {HOLDER}: ok" in ok_out
+    assert (
+        degraded_code,
+        degraded_result["status"],
+        degraded_result["exit_code"],
+        degraded_result["errors"][0]["code"],
+    ) == (3, "degraded", 3, "fleet_differs")
+    assert "HTTP 503" in degraded_err
+
+
+def test_status_prints_active_wave_members_and_stop_readiness_in_text_and_json(
+    narwhal_fleet, fleet, monkeypatch, capsys
+):
+    monkeypatch.setenv("NARWHAL_ROUTER_TOKEN", TOKEN)
+    fleet.wave("p0", "d0", state="drained")
+    fleet.ready[HOLDER] = (503, {"reason": "whole-wave drain w1"})
+
+    text_code = narwhal_fleet("status")
+    text_out = capsys.readouterr().out
+    json_code = narwhal_fleet("status", "--format", "json")
+    json_result = json.loads(capsys.readouterr().out)
+
+    assert text_code == 3
+    assert "Wave w1: active, ready to stop; members: d0, p0" in text_out
+    assert json_code == 3
+    assert json_result["data"]["wave"] == {
+        "id": "w1",
+        "active": True,
+        "members": ["d0", "p0"],
+        "ready_to_stop": True,
+    }
+
+
+def test_drain_empty_positional_with_wave_exits_2_via_argparse(
+    narwhal_fleet, fleet, monkeypatch, capsys
+):
+    monkeypatch.setenv("NARWHAL_ROUTER_TOKEN", TOKEN)
+
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    cli.add_commands(sub)
+    with pytest.raises(SystemExit) as caught:
+        parser.parse_args(["fleet", "drain", "", "--wave"])
+
+    assert caught.value.code == 2
+    assert "not allowed with argument ENGINE" in capsys.readouterr().err
+
+
+def test_kubernetes_drain_wave_warns_on_stderr_and_sends_wave_request(monkeypatch, capsys):
+    from narwhal.deployment.kubernetes import cli as kubernetes_cli
+    from narwhal.deployment.kubernetes import fleet as kubernetes_fleet
+
+    captured = []
+
+    def fake_request(self, verb, engines, deadline_s, timeout_s, entry=None, wave=False):
+        captured.append((verb, engines, deadline_s, wave))
+        req = kubernetes_fleet.Request("0" * 32, verb, tuple(engines), deadline_s, entry, wave=wave)
+        doc = {
+            "action": "drain",
+            "wave": True,
+            "engines": ["n1", "n2"],
+            "router": HOLDER,
+            "outcome": "ok",
+            "changes": [
+                {"action": "drain", "engine": "n1", "router": HOLDER, "outcome": "ok"},
+                {"action": "drain", "engine": "n2", "router": HOLDER, "outcome": "ok"},
+            ],
+            "error": None,
+        }
+        return req, doc
+
+    monkeypatch.setattr(kubernetes_cli.Session, "fleet_request", fake_request)
+
+    code = command.main(
+        [
+            "fleet",
+            "drain",
+            "--wave",
+            "--deadline",
+            "600",
+            "--target",
+            "kubernetes",
+            "--namespace",
+            "ns",
+        ]
+    )
+    out, err = capsys.readouterr()
+
+    assert code == 0
+    assert "HTTP 503" in err
+    assert f"drain n1 at {HOLDER}: ok" in out
+    assert captured == [("drain", [], 600.0, True)]
+
+
+@pytest.mark.parametrize(
+    ("filename", "content"),
+    [
+        (
+            "entry.json",
+            json.dumps(
+                {
+                    "iid": "d1",
+                    "url": "http://n2:8000",
+                    "attestation_url": "http://n2:8010/v1/attestation",
+                    "role": "decode",
+                }
+            ),
+        ),
+        (
+            "entry.yaml",
+            "iid: d1\nurl: http://n2:8000\nattestation_url: http://n2:8010/v1/attestation\n"
+            "role: decode\n",
+        ),
+    ],
+    ids=["json", "yaml"],
+)
+def test_join_entry_prints_ok_line_in_text_mode(
+    narwhal_fleet, fleet, tmp_path, monkeypatch, capsys, filename, content
+):
+    monkeypatch.setenv("NARWHAL_ROUTER_TOKEN", TOKEN)
+    entry_file = tmp_path / filename
+    entry_file.write_text(content)
+
+    status = narwhal_fleet("join", "--entry", str(entry_file))
+
+    out, err = capsys.readouterr()
+    assert (status, err) == (0, "")
+    assert out == f"join d1 at {HOLDER}: ok\n"
+    assert fleet.sent[0][0] == JOIN
+    assert fleet.sent[0][1]["iid"] == "d1"
+
+
+def test_join_refused_prints_reason_failed_checks_and_command_result(
+    narwhal_fleet, fleet, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("NARWHAL_ROUTER_TOKEN", TOKEN)
+    entry_file = tmp_path / "entry.json"
+    entry_file.write_text(json.dumps({"iid": "d1", "url": "http://n2:8000", "role": "decode"}))
+    fleet.answers[JOIN, "d1"] = (
+        409,
+        {
+            "error": "join validation failed",
+            "join": {"iid": "d1", "joined": False, "checks": [], "failures": ["model", "consume"]},
+        },
+    )
+
+    text_status = narwhal_fleet("join", "--entry", str(entry_file))
+    text_out, text_err = capsys.readouterr()
+    json_status = narwhal_fleet("join", "--entry", str(entry_file), "--format", "json")
+    json_out, _ = capsys.readouterr()
+
+    assert text_status == 1
+    assert (
+        f"join d1 at {HOLDER}: refused: join validation failed; failed checks: model, consume\n"
+        == text_out
+    )
+    assert "failed checks: model, consume" in text_err
+    result = json.loads(json_out)
+    assert (json_status, result["status"], result["exit_code"], result["operation"]) == (
+        1,
+        "failed_gate",
+        1,
+        "fleet join",
+    )
+    assert result["errors"][0]["code"] == "router_refused"
+
+
+def test_join_without_controlling_router_exits_4(narwhal_fleet, fleet, tmp_path, monkeypatch):
+    monkeypatch.setenv("NARWHAL_ROUTER_TOKEN", TOKEN)
+    fleet.holder = None
+    entry_file = tmp_path / "entry.json"
+    entry_file.write_text(json.dumps({"iid": "d1", "url": "http://n2:8000"}))
+
+    assert narwhal_fleet("join", "--entry", str(entry_file), "--timeout", "0.02") == 4
+
+
+def _passed_stage(stage: str) -> dict:
+    """Valid passed run-record entry for one fleet-scoped stage."""
+    return {
+        "stage": stage,
+        "scope": "fleet",
+        "instance": "",
+        "status": "passed",
+        "attempt": 1,
+        "directory": f"stages/{stage}/attempt-1",
+        "definition": "sha256:" + "0" * 64,
+        "input_digests": {},
+        "outputs": [],
+        "live_outputs": [],
+        "products": {},
+        "processes": [],
+        "command": None,
+        "started_at": 0,
+        "ended_at": 1,
+        "failure": None,
+        "invalidation": None,
+        "jobs": [],
+        "job_uids": {},
+        "stale_jobs": [],
+        "reasons": ["initial"],
+        "observed_at": {},
+        "reused": None,
+    }
+
+
+def _ssh_run(tmp_path, engines, deployment_env="", extra_stages=None):
+    """Create a minimal SSH run directory with `fleet-limits` and `discover` evidence."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(mode=0o700, exist_ok=True)
+    limits = run_dir / "stages/fleet-limits/attempt-1"
+    limits.mkdir(parents=True, exist_ok=True)
+    (limits / "fleet.json").write_text(json.dumps({"engines": engines}))
+    discover = run_dir / "stages/discover/attempt-1/config"
+    discover.mkdir(parents=True, exist_ok=True)
+    (discover / "deployment.env").write_text(deployment_env)
+    stages = {
+        "discover": _passed_stage("discover"),
+        "fleet-limits": _passed_stage("fleet-limits"),
+        **(extra_stages or {}),
+    }
+    run_record.write(
+        run_dir,
+        {
+            "run_id": "a" * 32,
+            "target": "ssh",
+            "narwhal_version": "0.64.1",
+            "revision": "r",
+            "graph_sha256": "sha256:" + "0" * 64,
+            "created_at": 0,
+            "updated_at": 0,
+            "lock": None,
+            "stale_locks": [],
+            "inputs": {},
+            "until": None,
+            "stages": stages,
+        },
+    )
+    fleet_file = tmp_path / "narwhal-fleet.yaml"
+    fleet_file.write_text(
+        "apiVersion: narwhal-inference.com/v1alpha1\nkind: NarwhalFleet\nspec:\n  ssh: {}\n"
+    )
+    return fleet_file, run_dir
+
+
+def test_ssh_join_engine_resolves_run_variables_and_appends_action_log(
+    narwhal_fleet, fleet, tmp_path, monkeypatch, capsys
+):
+    fleet_file, run_dir = _ssh_run(
+        tmp_path,
+        [
+            {"iid": "p0", "url": "http://p0:8000", "role": "prefill"},
+            {"iid": "d0", "url": "http://d0:8000", "role": "decode"},
+            {"iid": "d1", "url": "${NARWHAL_NODE_3_URL}", "role": "decode"},
+        ],
+        deployment_env="export NARWHAL_NODE_3_URL=http://192.0.2.13:8000\n",
+    )
+    monkeypatch.setattr(cli, "_loaded", lambda args: {"NARWHAL_ROUTER_TOKEN": TOKEN})
+
+    status = command.main(
+        [
+            "fleet",
+            "join",
+            "d1",
+            "--fleet",
+            str(fleet_file),
+            "--run",
+            str(run_dir),
+            "--router",
+            HOLDER,
+            "--format",
+            "json",
+        ]
+    )
+
+    result = json.loads(capsys.readouterr().out)
+    assert (status, result["status"], result["exit_code"]) == (0, "success", 0)
+    assert fleet.sent[0][:2] == (
+        JOIN,
+        {"iid": "d1", "url": "http://192.0.2.13:8000", "role": "decode"},
+    )
+    [logged] = (run_dir / "fleet/actions.jsonl").read_text().splitlines()
+    record = json.loads(logged)
+    assert (record["action"], record["outcome"], record["engines"]) == ("join", "ok", ["d1"])
+    assert result["artifacts"][0]["kind"] == "action_log"
+
+
+@pytest.mark.parametrize(
+    ("content", "cause"),
+    [
+        ("{bad", "not valid JSON or YAML"),
+        ("- iid: d1\n", "one engine entry object"),
+        (json.dumps({"iid": "d1", "url": "${UNSET_URL}"}), "does not resolve"),
+        (json.dumps({"iid": "d1", "url": "ftp://n2:8000"}), "http://"),
+        (json.dumps({"iid": "d1"}), "missing 'url'"),
+    ],
+    ids=["syntax", "list", "unresolved", "scheme", "missing-field"],
+)
+def test_join_entry_rejects_malformed_or_unresolved_file_with_exit_2(
+    narwhal_fleet, fleet, tmp_path, monkeypatch, capsys, content, cause
+):
+    monkeypatch.setenv("NARWHAL_ROUTER_TOKEN", TOKEN)
+    entry_file = tmp_path / "bad.yaml"
+    entry_file.write_text(content)
+
+    status = narwhal_fleet("join", "--entry", str(entry_file))
+
+    assert status == 2
+    assert cause in capsys.readouterr().err
+    assert fleet.sent == []
+
+
+def test_ssh_join_missing_engine_id_exits_2_without_logging(
+    narwhal_fleet, fleet, tmp_path, monkeypatch, capsys
+):
+    fleet_file, run_dir = _ssh_run(
+        tmp_path, [{"iid": "p0", "url": "http://p0:8000", "role": "prefill"}]
+    )
+    monkeypatch.setattr(cli, "_loaded", lambda args: {"NARWHAL_ROUTER_TOKEN": TOKEN})
+
+    status = command.main(
+        [
+            "fleet",
+            "join",
+            "n9",
+            "--fleet",
+            str(fleet_file),
+            "--run",
+            str(run_dir),
+            "--router",
+            HOLDER,
+        ]
+    )
+
+    assert status == 2
+    assert "no engine n9" in capsys.readouterr().err
+    assert not (run_dir / "fleet/actions.jsonl").exists()
+    assert fleet.sent == []
+
+
+def test_ssh_reset_still_joins_configured_missing_engines(
+    narwhal_fleet, fleet, tmp_path, monkeypatch, capsys
+):
+    fleet_file, run_dir = _ssh_run(
+        tmp_path,
+        [
+            {"iid": "p0", "url": "http://p0:8000", "role": "prefill"},
+            {"iid": "d0", "url": "http://d0:8000", "role": "decode"},
+            {"iid": "d1", "url": "${NARWHAL_NODE_3_URL}", "role": "decode"},
+        ],
+        deployment_env="export NARWHAL_NODE_3_URL=http://192.0.2.13:8000\n",
+    )
+    monkeypatch.setattr(cli, "_loaded", lambda args: {"NARWHAL_ROUTER_TOKEN": TOKEN})
+
+    status = command.main(
+        [
+            "fleet",
+            "reset",
+            "--fleet",
+            str(fleet_file),
+            "--run",
+            str(run_dir),
+            "--router",
+            HOLDER,
+        ]
+    )
+
+    out = capsys.readouterr().out
+    assert status == 0
+    assert f"join d1 at {HOLDER}: ok" in out
+    assert fleet.sent[0][:2] == (
+        JOIN,
+        {"iid": "d1", "url": "http://192.0.2.13:8000", "role": "decode"},
+    )
+
+
+def test_kubernetes_join_sends_entry_and_surfaces_stale_controller_release(
+    tmp_path, monkeypatch, capsys
+):
+    from narwhal.deployment.kubernetes import cli as kubernetes_cli
+    from narwhal.deployment.kubernetes import fleet as kubernetes_fleet
+
+    entry_file = tmp_path / "n3.yaml"
+    entry_file.write_text("iid: n3\nurl: ${NARWHAL_NODE_3_URL}\nrole: decode\n")
+    monkeypatch.setenv("NARWHAL_NODE_3_URL", "http://192.0.2.13:8000")
+    captured = []
+
+    def fake_request(self, verb, engines, deadline_s, timeout_s, entry=None):
+        captured.append((verb, engines, entry))
+        req = kubernetes_fleet.Request("0" * 32, verb, tuple(engines), deadline_s, entry)
+        doc = {
+            "action": "join",
+            "engines": ["n3"],
+            "router": HOLDER,
+            "outcome": "ok",
+            "changes": [{"action": "join", "engine": "n3", "router": HOLDER, "outcome": "ok"}],
+            "error": None,
+        }
+        return req, doc
+
+    monkeypatch.setattr(kubernetes_cli.Session, "fleet_request", fake_request)
+
+    ok_status = command.main(
+        ["fleet", "join", "--entry", str(entry_file), "--target", "kubernetes", "--namespace", "ns"]
+    )
+    ok_out = capsys.readouterr().out
+
+    def stale_request(self, verb, engines, deadline_s, timeout_s, entry=None):
+        raise kubernetes_cli.FleetRequestError(
+            "the fleet controller does not support join; upgrade the narwhal chart and its CRD "
+            f"to release {kubernetes_fleet.JOIN_RELEASE} or newer"
+        )
+
+    monkeypatch.setattr(kubernetes_cli.Session, "fleet_request", stale_request)
+    stale_status = command.main(
+        ["fleet", "join", "--entry", str(entry_file), "--target", "kubernetes", "--namespace", "ns"]
+    )
+    stale_err = capsys.readouterr().err
+
+    def missing_engine(self, verb, engines, deadline_s, timeout_s, entry=None):
+        raise ValueError("the fleet file has no engine n9; its engines are n1, n2")
+
+    monkeypatch.setattr(kubernetes_cli.Session, "fleet_request", missing_engine)
+    missing_status = command.main(
+        ["fleet", "join", "n9", "--target", "kubernetes", "--namespace", "ns"]
+    )
+    missing_err = capsys.readouterr().err
+
+    assert ok_status == 0
+    assert f"join n3 at {HOLDER}: ok\n" == ok_out
+    assert captured == [
+        ("join", [], {"iid": "n3", "url": "http://192.0.2.13:8000", "role": "decode"})
+    ]
+    assert stale_status == 4
+    assert "release 0.66.0 or newer" in stale_err
+    assert missing_status == 2
+    assert "no engine n9" in missing_err
+
+
+@pytest.mark.parametrize(
+    ("setup", "argv", "expected_code", "in_out", "not_in_out"),
+    [
+        (
+            lambda f: None,
+            ["remove", "d0"],
+            0,
+            f"remove d0 at {HOLDER}: ok",
+            "Warning:",
+        ),
+        (
+            lambda f: setattr(f, "leave_polls", 2),
+            ["remove", "d0"],
+            0,
+            f"remove d0 at {HOLDER}: ok (leaving)",
+            "docker stop",
+        ),
+        (
+            lambda f: f.answers.__setitem__(
+                ("/narwhal/engines/n9", "n9"), (404, {"error": "unknown engine: n9"})
+            ),
+            ["remove", "n9"],
+            1,
+            f"remove n9 at {HOLDER}: refused",
+            "docker stop",
+        ),
+        (
+            lambda f: f.answers.__setitem__(
+                ("/narwhal/engines/p0", "p0"), (409, {"error": "last prefill"})
+            ),
+            ["remove", "p0"],
+            1,
+            f"remove p0 at {HOLDER}: refused: last prefill",
+            "docker stop",
+        ),
+        (
+            lambda f: f.answers.__setitem__(
+                ("/narwhal/engines/d0", "d0"), (503, {"error": "service unavailable"})
+            ),
+            ["remove", "d0"],
+            4,
+            f"remove d0 at {HOLDER}: failed",
+            "docker stop",
+        ),
+        (
+            lambda f: setattr(f, "holder", None),
+            ["remove", "d0", "--timeout", "0.02"],
+            4,
+            "remove d0: failed",
+            "docker stop",
+        ),
+    ],
+    ids=["200", "202-leaving", "404", "409", "503", "no-holder"],
+)
+def test_remove_maps_each_router_status_to_exit_code_and_output(
+    narwhal_fleet, fleet, monkeypatch, capsys, setup, argv, expected_code, in_out, not_in_out
+):
+    monkeypatch.setenv("NARWHAL_ROUTER_TOKEN", TOKEN)
+    setup(fleet)
+
+    code = narwhal_fleet(*argv)
+
+    out = capsys.readouterr().out
+    assert code == expected_code
+    assert in_out in out
+    assert not_in_out not in out
+
+
+def test_remove_wait_exits_0_when_left_and_3_when_past_deadline(
+    narwhal_fleet, fleet, monkeypatch, capsys
+):
+    monkeypatch.setenv("NARWHAL_ROUTER_TOKEN", TOKEN)
+    monkeypatch.setattr(cli.actions, "POLL_SECONDS", 0.005)
+    fleet.leave_polls = 2
+
+    ok_code = narwhal_fleet("remove", "d0", "--wait", "--deadline", "60")
+    ok_out = capsys.readouterr().out
+
+    fleet.set("p0", state="deadline_exceeded", error="requests still in flight", leaving=True)
+    fleet.membership["leaving"] = ["p0"]
+    fleet.answers["/narwhal/engines/p0", "p0"] = (202, fleet.membership)
+
+    degraded_code = narwhal_fleet("remove", "p0", "--wait", "--format", "json")
+    degraded_result = json.loads(capsys.readouterr().out)
+
+    assert ok_code == 0
+    assert "docker stop <engine-container> <sidecar-container>" in ok_out
+    assert (
+        degraded_code,
+        degraded_result["status"],
+        degraded_result["exit_code"],
+        degraded_result["errors"][0]["code"],
+    ) == (3, "degraded", 3, "fleet_differs")
+
+
+def test_ssh_remove_prints_recorded_containers_warns_when_configured_and_logs_action(
+    narwhal_fleet, fleet, tmp_path, monkeypatch, capsys
+):
+    fleet.membership["engines"] = [
+        {"iid": "n1", "role": "prefill"},
+        {"iid": "n2", "role": "decode"},
+        {"iid": "x9", "role": "decode"},
+    ]
+    engine_stage = {
+        **_passed_stage("engine-start"),
+        "scope": "engine",
+        "instance": "engine-2",
+        "directory": "stages/engine-start/engine-2/attempt-1",
+        "processes": [
+            {
+                "name": "engine-2",
+                "host": "host-b",
+                "container_id": "c0ffee123456" + "0" * 52,
+                "started_at": "2026-01-01T00:00:00Z",
+            }
+        ],
+    }
+    sidecar_name = "narwhal-" + "a" * 32 + "-sidecar-2"
+    sidecar_stage = {
+        **_passed_stage("sidecar-start"),
+        "scope": "engine",
+        "instance": "engine-2",
+        "directory": "stages/sidecar-start/engine-2/attempt-1",
+        "processes": [
+            {
+                "name": "sidecar-2",
+                "host": "host-b",
+                "kind": "container",
+                "container": sidecar_name,
+            }
+        ],
+    }
+    fleet_file, run_dir = _ssh_run(
+        tmp_path,
+        [
+            {"iid": "n1", "url": "http://n1:8000", "role": "prefill"},
+            {"iid": "n2", "url": "http://n2:8000", "role": "decode"},
+        ],
+        extra_stages={
+            "engine-start[engine-2]": engine_stage,
+            "sidecar-start[engine-2]": sidecar_stage,
+        },
+    )
+    monkeypatch.setattr(cli, "_loaded", lambda args: {"NARWHAL_ROUTER_TOKEN": TOKEN})
+
+    configured_code = command.main(
+        [
+            "fleet",
+            "remove",
+            "n2",
+            "--fleet",
+            str(fleet_file),
+            "--run",
+            str(run_dir),
+            "--router",
+            HOLDER,
+        ]
+    )
+    configured_out = capsys.readouterr().out
+
+    extra_code = command.main(
+        [
+            "fleet",
+            "remove",
+            "x9",
+            "--fleet",
+            str(fleet_file),
+            "--run",
+            str(run_dir),
+            "--router",
+            HOLDER,
+            "--format",
+            "json",
+        ]
+    )
+    extra_result = json.loads(capsys.readouterr().out)
+
+    assert configured_code == 0
+    assert (
+        f"docker stop c0ffee123456 {sidecar_name} && docker rm c0ffee123456 {sidecar_name}"
+        in configured_out
+    )
+    assert "on host-b" in configured_out
+    assert "narwhal fleet reset and the next deployment add n2 back." in configured_out
+    assert (extra_code, extra_result["status"], extra_result["exit_code"]) == (0, "success", 0)
+    extra_change = extra_result["data"]["changes"][0]
+    assert extra_change["in_fleet_file"] is False
+    assert "warning" not in extra_change
+    assert "<engine-container> <sidecar-container>" in extra_change["stop_hint"]
+    logged = [
+        json.loads(line) for line in (run_dir / "fleet/actions.jsonl").read_text().splitlines()
+    ]
+    assert [(row["action"], row["engines"]) for row in logged] == [
+        ("remove", ["n2"]),
+        ("remove", ["x9"]),
+    ]
+
+
+def test_kubernetes_remove_prints_pod_guidance_and_surfaces_stale_controller_release(
+    monkeypatch, capsys
+):
+    from narwhal.deployment.kubernetes import cli as kubernetes_cli
+    from narwhal.deployment.kubernetes import fleet as kubernetes_fleet
+
+    answers = iter(
+        [
+            (True, True),
+            (True, False),
+        ]
+    )
+
+    def fake_request(self, verb, engines, deadline_s, timeout_s, entry=None):
+        left, in_fleet_file = next(answers)
+        req = kubernetes_fleet.Request("0" * 32, verb, tuple(engines), deadline_s, entry)
+        doc = {
+            "action": "remove",
+            "engines": list(engines),
+            "router": HOLDER,
+            "outcome": "ok",
+            "changes": [
+                {
+                    "action": "remove",
+                    "engine": engines[0],
+                    "router": HOLDER,
+                    "outcome": "ok",
+                    "left": left,
+                    "in_fleet_file": in_fleet_file,
+                }
+            ],
+            "error": None,
+        }
+        return req, doc
+
+    monkeypatch.setattr(kubernetes_cli.Session, "fleet_request", fake_request)
+
+    owned_code = command.main(
+        ["fleet", "remove", "n2", "--target", "kubernetes", "--namespace", "ns"]
+    )
+    owned_out = capsys.readouterr().out
+
+    standalone_code = command.main(
+        ["fleet", "remove", "n5", "--target", "kubernetes", "--namespace", "ns"]
+    )
+    standalone_out = capsys.readouterr().out
+
+    def stale_request(self, verb, engines, deadline_s, timeout_s, entry=None):
+        raise kubernetes_cli.FleetRequestError(
+            "the fleet controller does not support remove; upgrade the narwhal chart and its CRD "
+            f"to release {kubernetes_fleet.JOIN_RELEASE} or newer"
+        )
+
+    monkeypatch.setattr(kubernetes_cli.Session, "fleet_request", stale_request)
+    stale_code = command.main(
+        ["fleet", "remove", "n2", "--target", "kubernetes", "--namespace", "ns"]
+    )
+    stale_err = capsys.readouterr().err
+
+    assert owned_code == 0
+    assert "NarwhalFleet owns n2's pod and sidecar." in owned_out
+    assert "Do not delete the pod directly." in owned_out
+    assert "narwhal fleet reset and the next deployment add n2 back." in owned_out
+    assert standalone_code == 0
+    assert "kubectl delete pod <engine-pod> --namespace ns" in standalone_out
+    assert "Warning:" not in standalone_out
+    assert stale_code == 4
+    assert "release 0.66.0 or newer" in stale_err
+
+
+def test_kubernetes_restart_prints_steps_and_surfaces_stale_controller_release(monkeypatch, capsys):
+    from narwhal.deployment.kubernetes import cli as kubernetes_cli
+    from narwhal.deployment.kubernetes import fleet as kubernetes_fleet
+
+    def fake_request(self, verb, engines, deadline_s, timeout_s, entry=None):
+        req = kubernetes_fleet.Request("0" * 32, verb, tuple(engines), deadline_s, entry)
+        doc = {
+            "action": "restart",
+            "engines": list(engines),
+            "router": HOLDER,
+            "outcome": "ok",
+            "steps": [
+                {"step": "drain", "engine": "n2", "router": HOLDER, "outcome": "ok"},
+                {"step": "stop", "engine": "n2", "pod": "engine-2", "outcome": "ok"},
+                {"step": "start", "engine": "n2", "pod": "engine-2", "outcome": "ok"},
+                {"step": "readmit", "engine": "n2", "router": HOLDER, "outcome": "ok"},
+            ],
+            "error": None,
+        }
+        return req, doc
+
+    monkeypatch.setattr(kubernetes_cli.Session, "fleet_request", fake_request)
+    ok_code = command.main(
+        ["fleet", "restart", "n2", "--target", "kubernetes", "--namespace", "ns"]
+    )
+    ok_out = capsys.readouterr().out
+
+    def stale_request(self, verb, engines, deadline_s, timeout_s, entry=None):
+        raise kubernetes_cli.FleetRequestError(
+            "the fleet controller does not support restart; upgrade the narwhal chart and its CRD "
+            f"to release {kubernetes_fleet.JOIN_RELEASE} or newer"
+        )
+
+    monkeypatch.setattr(kubernetes_cli.Session, "fleet_request", stale_request)
+    stale_code = command.main(
+        ["fleet", "restart", "n2", "--target", "kubernetes", "--namespace", "ns"]
+    )
+    stale_err = capsys.readouterr().err
+
+    assert ok_code == 0
+    assert f"restart n2 drain at {HOLDER}: ok" in ok_out
+    assert "restart n2 stop (engine-2): ok" in ok_out
+    assert "restart n2 start (engine-2): ok" in ok_out
+    assert f"restart n2 readmit at {HOLDER}: ok" in ok_out
+    assert stale_code == 4
+    assert "release 0.66.0 or newer" in stale_err
+
+
 @pytest.mark.parametrize("argv", [["drain", "d0"], ["status"], ["watch", "--once"]])
 def test_an_action_without_a_control_token_is_invalid_input(narwhal_fleet, fleet, capsys, argv):
     status = narwhal_fleet(*argv)
@@ -143,27 +953,167 @@ def test_watch_without_a_router_that_answers_exits_4(narwhal_fleet, fleet, monke
     assert (status, result["errors"][0]["code"]) == (4, "operation_failed")
 
 
+def test_kubernetes_watch_and_wait_commands_report_frames_and_outcomes(monkeypatch, capsys):
+    from narwhal.deployment.kubernetes import cli as kubernetes_cli
+    from narwhal.deployment.kubernetes import fleet as kubernetes_fleet
+
+    captured_requests: list[tuple[str, list[str], float | None, dict]] = []
+
+    def fake_request(self, verb, engines, deadline_s, timeout_s, entry=None, **kwargs):
+        captured_requests.append((verb, list(engines), deadline_s, dict(kwargs)))
+        req = kubernetes_fleet.Request(
+            "0" * 32,
+            verb,
+            tuple(engines),
+            deadline_s,
+            entry,
+            wave=kwargs.get("wave", False),
+            wait=kwargs.get("wait", False),
+        )
+        if verb == "drain" and kwargs.get("wave"):
+            doc = {
+                "action": "drain",
+                "wave": True,
+                "engines": ["n1", "n2"],
+                "router": HOLDER,
+                "outcome": "ok",
+                "changes": [
+                    {"action": "drain", "engine": "n1", "router": HOLDER, "outcome": "ok"},
+                    {"action": "drain", "engine": "n2", "router": HOLDER, "outcome": "ok"},
+                ],
+                "error": None,
+            }
+        elif verb == "remove":
+            doc = {
+                "action": "remove",
+                "engines": list(engines),
+                "router": HOLDER,
+                "outcome": "ok",
+                "changes": [
+                    {
+                        "action": "remove",
+                        "engine": engines[0],
+                        "router": HOLDER,
+                        "outcome": "ok",
+                        "left": True,
+                        "in_fleet_file": True,
+                    }
+                ],
+                "error": None,
+            }
+        else:
+            doc = {
+                "action": "drain",
+                "engines": list(engines),
+                "router": HOLDER,
+                "outcome": "degraded",
+                "changes": [
+                    {
+                        "action": "drain",
+                        "engine": engines[0],
+                        "router": HOLDER,
+                        "outcome": "degraded",
+                        "error": f"{engines[0]} passed its drain deadline",
+                    }
+                ],
+                "error": f"drain {engines[0]}: {engines[0]} passed its drain deadline",
+            }
+        return req, doc
+
+    monkeypatch.setattr(kubernetes_cli.Session, "fleet_request", fake_request)
+
+    drain_code = command.main(
+        ["fleet", "drain", "n1", "--wait", "--target", "kubernetes", "--namespace", "ns"]
+    )
+    drain_io = capsys.readouterr()
+    wave_code = command.main(
+        ["fleet", "drain", "--wave", "--wait", "--target", "kubernetes", "--namespace", "ns"]
+    )
+    wave_io = capsys.readouterr()
+    remove_code = command.main(
+        ["fleet", "remove", "n2", "--wait", "--target", "kubernetes", "--namespace", "ns"]
+    )
+    remove_io = capsys.readouterr()
+
+    assert drain_code == 3
+    assert "passed its drain deadline" in drain_io.out
+    assert wave_code == 0
+    assert "HTTP 503" in wave_io.err
+    assert f"drain n1 at {HOLDER}: ok" in wave_io.out
+    assert remove_code == 0
+    assert "NarwhalFleet owns n2's pod and sidecar." in remove_io.out
+    assert captured_requests == [
+        ("drain", ["n1"], None, {"wait": True}),
+        ("drain", [], None, {"wave": True, "wait": True}),
+        ("remove", ["n2"], None, {"wait": True}),
+    ]
+
+    class FakeWatchReader:
+        def __init__(self, session, *, interval_s, once, timeout_s):
+            self.url = HOLDER
+            self._calls = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def fetch(self, _url):
+            self._calls += 1
+            return (
+                {"pools": {"prefill": ["n1"], "decode": ["n2"]}, "resident": {"n1": {"p": 1}}},
+                f"narwhal_served_total {self._calls * 5}\n",
+            )
+
+    monkeypatch.setattr(kubernetes_cli, "KubernetesWatchReader", FakeWatchReader)
+    watch_code = command.main(
+        [
+            "fleet",
+            "watch",
+            "--once",
+            "--interval",
+            "0.001",
+            "--target",
+            "kubernetes",
+            "--namespace",
+            "ns",
+        ]
+    )
+    watch_out = capsys.readouterr().out
+    assert watch_code == 0
+    assert HOLDER in watch_out
+    assert "n1" in watch_out
+    assert "prefill" in watch_out
+
+
 @pytest.mark.parametrize(
     ("argv", "named"),
     [
         (["status", "--target", "kubernetes", "--router", HOLDER], "--router"),
-        (["drain", "d0", "--target", "kubernetes", "--namespace", "n", "--wait"], "--wait"),
+        (["watch", "--target", "kubernetes", "--router", HOLDER], "--router"),
         (["status", "--target", "kubernetes"], "--namespace"),
-        (["watch", "--target", "kubernetes"], "Grafana"),
+        (["watch", "--target", "kubernetes"], "--namespace"),
         (["status", "--namespace", "n"], "--target kubernetes"),
+        (["watch", "--namespace", "n", "--router", HOLDER], "--target kubernetes"),
         (["status"], "--router"),
         (["status", "--router", HOLDER, "--run", "r1"], "--fleet"),
         (["reset", "--router", HOLDER], "--run"),
+        (["join", "d1", "--router", HOLDER], "--run"),
+        (["restart", "d0", "--router", HOLDER], "--fleet"),
     ],
     ids=[
         "kubernetes-router",
-        "kubernetes-wait",
+        "kubernetes-watch-router",
         "kubernetes-unnamed",
-        "kubernetes-watch",
+        "kubernetes-watch-unnamed",
         "ssh-namespace",
+        "ssh-watch-namespace",
         "ssh-unnamed",
         "run-without-fleet",
         "reset-without-run",
+        "join-engine-without-run",
+        "restart-without-fleet",
     ],
 )
 def test_options_that_do_not_go_together_are_invalid_input(
@@ -185,6 +1135,15 @@ def test_options_that_do_not_go_together_are_invalid_input(
         ["drain", "d0", "--deadline", "86401"],
         ["drain", "--router", HOLDER],
         ["drain", "d0", "d1"],
+        ["drain", "d0", "--wave", "--router", HOLDER],
+        ["join", "--router", HOLDER],
+        ["join", "d0", "--entry", "e.json", "--router", HOLDER],
+        ["remove", "--router", HOLDER],
+        ["remove", "d0", "d1"],
+        ["remove", "d0", "--deadline", "86401"],
+        ["restart", "--router", HOLDER],
+        ["restart", "d0", "d1"],
+        ["restart", "d0", "--deadline", "86401"],
     ],
     ids=[
         "router-without-scheme",
@@ -192,6 +1151,15 @@ def test_options_that_do_not_go_together_are_invalid_input(
         "deadline-over-a-day",
         "no-engine",
         "two-engines",
+        "drain-engine-and-wave",
+        "join-neither",
+        "join-both",
+        "remove-no-engine",
+        "remove-two-engines",
+        "remove-deadline-over-a-day",
+        "restart-no-engine",
+        "restart-two-engines",
+        "restart-deadline-over-a-day",
     ],
 )
 def test_an_argument_error_exits_2_with_a_usage_message(capsys, argv):
@@ -200,3 +1168,29 @@ def test_an_argument_error_exits_2_with_a_usage_message(capsys, argv):
 
     assert exited.value.code == 2
     assert "usage:" in capsys.readouterr().err
+
+
+def test_status_with_color_always_renders_rich_tables(narwhal_fleet, fleet, monkeypatch, capsys):
+    monkeypatch.setenv("NARWHAL_ROUTER_TOKEN", TOKEN)
+    fleet.state["ejected"].append("d0")
+
+    status = narwhal_fleet("--color", "always", "status")
+
+    out = capsys.readouterr().out
+    assert status == 0
+    assert "PRIMARY" in out
+    assert "STANDBY" in out
+    assert "prefill" in out
+    assert "decode" in out
+    assert "\x1b[" in out
+
+
+def test_status_with_color_never_keeps_plain_lines(narwhal_fleet, fleet, monkeypatch, capsys):
+    monkeypatch.setenv("NARWHAL_ROUTER_TOKEN", TOKEN)
+
+    status = narwhal_fleet("--color", "never", "status")
+
+    out = capsys.readouterr().out
+    assert status == 0
+    assert "\x1b[" not in out
+    assert f"Router {HOLDER}: holds the lease, ready" in out

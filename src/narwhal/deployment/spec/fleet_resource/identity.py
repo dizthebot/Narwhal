@@ -1,4 +1,4 @@
-"""Names, annotations, environment variables and limits of the NarwhalFleet resource."""
+"""NarwhalFleet resource names, annotations, environment variables, and limits."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ NAME = "fleet"
 
 
 def qualified(name: str) -> str:
-    """Name qualified by the Narwhal API group."""
+    """Prefix `name` with the Narwhal API group."""
     return f"{GROUP}/{name}"
 
 
@@ -34,6 +34,7 @@ SCHEMA_SHA256 = qualified("schema-sha256")
 REQUESTED_AT = qualified("requested-at")
 EXPORT_REQUEST = qualified("export-request")
 FLEET_REQUEST = qualified("fleet-request")
+WATCH_REQUEST = qualified("watch-request")
 CONTROLLER_LEASE = f"controller.{GROUP}"
 CLI_MANAGER = "narwhal-cli"
 CRD_LABELS = {"app.kubernetes.io/name": "narwhal", "app.kubernetes.io/part-of": "narwhal"}
@@ -53,7 +54,7 @@ TIMEOUT_STAGES = (
 
 
 def stage_condition(stage: str) -> str:
-    """Condition type that reports a stage of the Kubernetes graph."""
+    """Return the status condition type for a Kubernetes deployment stage."""
     if stage not in STAGES:
         raise ValueError(f"{stage} is not a stage of the Kubernetes graph")
     return STAGE_CONDITION + stage

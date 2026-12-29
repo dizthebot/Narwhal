@@ -43,36 +43,36 @@ python -m narwhal.deployment.load_trial [-h] --base BASE [--unix-socket UNIX_SOC
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `command` | `prepare` or `run` | | Action to take: `prepare` writes a workload file, `run` offers a workload to the router. |
-| `--base` | string | | HTTP origin of the router, with an optional path prefix. Required. |
-| `--unix-socket` | path | | Unix socket used for every request, such as an SSH forwarding socket. `--base` then sets the scheme, the Host header and the path. |
-| `--state-socket` | path | the connection used for the requests | Unix socket for reading the router's /narwhal/state. Applies when `--unix-socket` reaches a load balancer that forwards only the serving routes. |
-| `--state-base` | string | `--base` | HTTP origin for reading the router's /narwhal/state. Applies when `--base` is a load balancer that forwards only the serving routes. |
-| `--out` | path | | Directory to create for the output files. It must not exist. Required. |
-| `--api-key-env` | string | | Name of the environment variable that contains the bearer token of the requests. |
-| `--router-token-env` | string | | Name of the environment variable that contains the control token for the requests to /narwhal/state. Applies to run. |
-| `--backend` | `llamacpp`, `sglang`, `trtllm` or `vllm` | `vllm` | Engine backend of the fleet. On a backend whose streams carry no token IDs, prepare draws prompts from a fixed token ID pool, and run counts each streamed choice as one output token. |
-| `--workload` | path | | Workload file from prepare. run requires it. |
-| `--expected-model` | string | | Served model name the workload must contain. Applies to run. |
-| `--input-tokens` | integer | `8192` | Prompt tokens of each request. Applies to prepare. |
-| `--output-tokens` | integer | `128` | Output tokens of each request. Applies to prepare. |
-| `--seed` | integer | `1729` | Seed of the workload's prompts. Applies to prepare. |
-| `--prefix-tokens` | integer | | Tokens of the prefix that the prompts of a shared-prefix workload start with. Applies to prepare, with `--families`. |
-| `--families` | integer | | Number of distinct prefixes of a shared-prefix workload. With 0, every prompt has its own prefix. Applies to prepare, with `--prefix-tokens`. |
-| `--run-seed` | integer | `0` | Seed that varies the prompts between runs of one shared-prefix workload. Applies to run. |
-| `--rate` | float | `0.5` | Requests offered per second. Applies to run. |
-| `--requests` | integer | `200` | Number of requests to offer. Applies to run. |
-| `--ttft` | float | `2.0` | Time to first token limit of a request, in seconds. Applies to run. |
-| `--tpot` | float | `0.0333` | Time per output token limit of a request, in seconds. Applies to run. |
-| `--attainment` | float | `0.95` | Fraction of the offered requests that must complete within `--ttft` and `--tpot`, above 0 and at most 1. Applies to run. |
-| `--timeout` | float | `120.0` | Seconds allowed for each request and for each wait for the router to drain. |
-| `--max-inflight` | integer | `64` | Requests in flight at once. A request that is due above this limit is not sent and counts as a schedule miss. |
-| `--max-lag` | float | `0.05` | Seconds that a request may start after its scheduled time. A later request is not sent and counts as a schedule miss. |
+| `--base` | string | | Router HTTP origin, with an optional path prefix. Required. |
+| `--unix-socket` | path | | Unix socket for router requests, such as an SSH tunnel. `--base` sets the URL scheme, Host header, and path. |
+| `--state-socket` | path | `--unix-socket` | Unix socket for /narwhal/state when `--unix-socket` reaches a serving-only load balancer. |
+| `--state-base` | string | `--base` | HTTP origin for /narwhal/state when `--base` reaches a serving-only load balancer. |
+| `--out` | path | | New output directory that must not exist yet. Required. |
+| `--api-key-env` | string | | Environment variable that holds the request bearer token. |
+| `--router-token-env` | string | | Environment variable that holds the control token for /narwhal/state during run. |
+| `--backend` | `llamacpp`, `sglang`, `trtllm` or `vllm` | `vllm` | Fleet engine backend (default: `vllm`). Without streamed token IDs, prepare uses fixed IDs and run counts one token per choice. |
+| `--workload` | path | | Workload JSON file from prepare (required for run). |
+| `--expected-model` | string | | Served model name that the workload must match during run. |
+| `--input-tokens` | integer | `8192` | Prompt tokens per request for prepare. |
+| `--output-tokens` | integer | `128` | Output tokens per request for prepare. |
+| `--seed` | integer | `1729` | Random seed for workload prompts in prepare. |
+| `--prefix-tokens` | integer | | Shared-prefix length in tokens for prepare (requires `--families`). |
+| `--families` | integer | | Distinct prefix families for prepare with `--prefix-tokens` (0 gives each prompt a unique prefix). |
+| `--run-seed` | integer | `0` | Per-run seed that varies shared-prefix suffixes during run. |
+| `--rate` | float | `0.5` | Offered request rate per second for run. |
+| `--requests` | integer | `200` | Number of requests to send during run. |
+| `--ttft` | float | `2.0` | Per-request TTFT budget in seconds for run. |
+| `--tpot` | float | `0.0333` | Per-request TPOT budget in seconds for run. |
+| `--attainment` | float | `0.95` | Fraction of offered requests in (0, 1] that must meet `--ttft` and `--tpot` during run. |
+| `--timeout` | float | `120.0` | Timeout in seconds for each request and each router-drain wait. |
+| `--max-inflight` | integer | `64` | Maximum concurrent requests in flight (default: 64). Due requests above this cap count as schedule misses without sending. |
+| `--max-lag` | float | `0.05` | Maximum start lag in seconds after a request's scheduled time (default: 0.05). Later requests count as schedule misses without sending. |
 
 - `run` requires `--workload`.
 - `--input-tokens`, `--rate`, `--requests`, `--ttft`, `--tpot`, `--timeout`, `--max-inflight` and `--max-lag` are finite and positive.
 - `--attainment` is above 0 and at most 1. `--output-tokens` is at least 1.
 - `--seed`, `--families` and `--run-seed` are zero or greater.
-- `--prefix-tokens` and `--families` are given together. `--prefix-tokens` is at least 1 and less than `--input-tokens`.
+- Pass `--prefix-tokens` and `--families` together. `--prefix-tokens` is at least 1 and less than `--input-tokens`.
 - `--base` and `--state-base` are `http` or `https` URLs without credentials, a query or a fragment.
 - `--state-base` and `--state-socket` exclude each other.
 - The variable in `--api-key-env` is set and not empty.
@@ -121,18 +121,28 @@ Write the Prometheus discovery target files of one router or router pair.
 No Narwhal command runs this module. `narwhal.observability.stack.start.cli` writes the same target files when it starts the stack. For the monitoring setup, see [Setting up monitoring](../../observe/monitoring.md).
 
 ```text
-python -m narwhal.observability.stack.make_targets [-h] --router-url ROUTER_URL
+python -m narwhal.observability.stack.make_targets [-h] [--router-url ROUTER_URL]
                                                    [--targets-url TARGETS_URL]
+                                                   [--sidecar-url SIDECAR_URL]
+                                                   [--witness-url WITNESS_URL]
+                                                   [--engine-gpu ENGINE_GPU]
                                                    [--output-dir OUTPUT_DIR]
 ```
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--router-url` | string, repeatable | | Router HTTP origin. For a router pair, repeat the option or separate the origins with commas. Required. |
-| `--targets-url` | string | | Origin of the load balancer that reaches the primary. A router pair requires it. |
-| `--output-dir` | path | `runs/observability/mounts/prometheus/targets` | Directory to write the target files to. |
+| `--router-url` | string, repeatable | comma-separated `NARWHAL_ROUTER_URL` | Router HTTP origin that Prometheus scrapes. Repeat this option for each router in a pair. |
+| `--targets-url` | string | `NARWHAL_TARGETS_URL` or `--router-url` | HTTP origin that serves engine targets to Prometheus. A router pair requires the load-balancer origin for the primary router. |
+| `--sidecar-url` | string, repeatable | comma-separated `NARWHAL_SIDECAR_URLS` | HTTP origin of an attestation sidecar that Prometheus scrapes. Repeat this option for each engine. |
+| `--witness-url` | string | `NARWHAL_WITNESS_URL` | HTTP origin of narwhal-witness that Prometheus scrapes for router-pair lease metrics. |
+| `--engine-gpu` | string, repeatable | comma-separated `NARWHAL_ENGINE_GPUS` | DCGM exporter entry for an engine GPU as IID=UUID@ORIGIN. Repeat this option for each engine GPU. |
+| `--output-dir` | path | `runs/observability/mounts/prometheus/targets` | Output directory for JSON target files. |
 
-Router origins are distinct. A router pair requires `--targets-url`, and `--targets-url` must not name a router. `--router-url` and `--targets-url` are `http` origins with an explicit host and port and without credentials, a path, a query or a fragment.
+- The command needs `--router-url` or `NARWHAL_ROUTER_URL`.
+- Router origins are distinct. A router pair requires `--targets-url`, and `--targets-url` must not name a router.
+- Sidecar origins and GPU UUIDs must be distinct.
+- `--router-url`, `--targets-url`, `--sidecar-url`, `--witness-url`, and `--engine-gpu` exporters are `http` origins with a non-zero port and no path, query, fragment, or credentials.
+- `NARWHAL_TARGETS_URL` and `NARWHAL_WITNESS_URL` set the defaults for `--targets-url` and `--witness-url`. The table shows the defaults with those variables unset.
 
 ## `python -m narwhal.deployment.attestation_contract.cli`
 
@@ -310,8 +320,8 @@ python -m narwhal.deployment.host_http wait [-h] [--ca CA] [--connect CONNECT] u
 | --- | --- | --- | --- |
 | `url` | string | | URL to request. |
 | `seconds` | float | | Seconds to wait. |
-| `--ca` | string | | PEM file of certificates to trust for an https URL, beside the system's. |
-| `--connect` | string | | HOST:PORT to connect to for an https URL, verified against its host. |
+| `--ca` | string | | PEM CA bundle trusted alongside system root certificates for HTTPS URLs. |
+| `--connect` | string | | Override HOST:PORT for an HTTPS connection, with TLS checked against the URL hostname. |
 
 ### `python -m narwhal.deployment.host_http responses`
 
@@ -323,8 +333,8 @@ python -m narwhal.deployment.host_http responses [-h] [--completion COMPLETION] 
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `base` | string | | Base URL of the router. |
-| `--completion` | string | | JSON body of one completion request to send and return as completion.json. |
+| `base` | string | | Router base URL. |
+| `--completion` | string | | JSON completion request body sent once and emitted as completion.json. |
 | `--serving` | flag | | Return only the /health and /ready responses. |
 
 ### `python -m narwhal.deployment.host_http status`
@@ -349,7 +359,7 @@ python -m narwhal.deployment.host_http controls [-h] base
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `base` | string | | Base URL of the router. |
+| `base` | string | | Router base URL. |
 
 ### `python -m narwhal.deployment.host_http control`
 
@@ -362,7 +372,7 @@ python -m narwhal.deployment.host_http control [-h] seconds BASE [BASE ...]
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `seconds` | float | | Seconds to wait. |
-| `BASE` | list of strings | | Base URL of each router. |
+| `BASE` | list of strings | | Base URL for each router. |
 
 ### `python -m narwhal.deployment.host_http overhead`
 
@@ -376,13 +386,13 @@ python -m narwhal.deployment.host_http overhead [-h] --completion COMPLETION --r
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `base` | string | | Base URL of the router. |
-| `--completion` | string | | JSON body of the completion request to send. Required. |
-| `--requests` | integer | | Requests in each round. Required. |
-| `--concurrency` | integer | | Requests in flight at once. Required. |
-| `--limit` | float | | Limit of the median overhead, in seconds. Required. |
-| `--rounds` | integer | | Number of measured rounds. Required. |
-| `--warmup` | integer | | Requests to send before the first round. Required. |
+| `base` | string | | Router base URL. |
+| `--completion` | string | | JSON completion request body sent in each round. Required. |
+| `--requests` | integer | | Requests per round. Required. |
+| `--concurrency` | integer | | Concurrent requests in flight. Required. |
+| `--limit` | float | | Maximum median router overhead in seconds. Required. |
+| `--rounds` | integer | | Number of measurement rounds. Required. |
+| `--warmup` | integer | | Warmup requests sent before the first round. Required. |
 
 ### `python -m narwhal.deployment.host_http witness`
 
@@ -394,7 +404,7 @@ python -m narwhal.deployment.host_http witness [-h] base
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `base` | string | | Base URL of the witness. |
+| `base` | string | | Witness base URL. |
 
 ### `python -m narwhal.deployment.host_http readmit`
 
@@ -406,9 +416,9 @@ python -m narwhal.deployment.host_http readmit [-h] base seconds [IID[=START] ..
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `base` | string | | Base URL of the router that controls the fleet. |
+| `base` | string | | Base URL for the controlling router. |
 | `seconds` | float | | Seconds to wait. |
-| `IID[=START]` | list of strings | | ID of a restarted engine, with the process start that the engine had before its restart when one is known. |
+| `IID[=START]` | list of strings | | Restarted engine ID, optionally paired with its prior process-start timestamp as IID=START. |
 
 ### `python -m narwhal.deployment.host_http fleet`
 
@@ -420,8 +430,26 @@ python -m narwhal.deployment.host_http fleet [-h] --request REQUEST BASE [BASE .
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--request` | string | | Fleet request, as JSON. Required. |
-| `BASE` | list of strings | | Base URL of each router. |
+| `--request` | string | | Fleet action payload in JSON. Required. |
+| `BASE` | list of strings | | Base URL for each router. |
+
+### `python -m narwhal.deployment.host_http watch`
+
+Stream compact router state and metrics samples as narwhal-watch lines.
+
+```text
+python -m narwhal.deployment.host_http watch [-h] [--interval INTERVAL] [--duration DURATION]
+                                             [--samples SAMPLES] [--start-seq START_SEQ] BASE
+                                             [BASE ...]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--interval` | float | `1.0` | Seconds between readings. |
+| `--duration` | float | `60.0` | Seconds to stream readings. |
+| `--samples` | integer | | Maximum number of readings to emit. |
+| `--start-seq` | integer | `1` | Initial sequence number. |
+| `BASE` | list of strings | | Base URL for each router. |
 
 ## `python -m narwhal.backends.vllm.runtime`
 

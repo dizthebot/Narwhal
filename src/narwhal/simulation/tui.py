@@ -1,4 +1,4 @@
-"""Interactive terminal counterfactual fleet studio (`WhatIfStudio`) using Rich and termios."""
+"""Interactive terminal studio (`WhatIfStudio`) for counterfactual fleet simulation."""
 
 from __future__ import annotations
 
@@ -6,15 +6,10 @@ import base64
 import contextlib
 import io
 import json
-import os
-import select
-import sys
-import termios
-import tty
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal, Protocol, TextIO
+from typing import Any, Literal, TextIO
 
 from rich import box
 from rich.console import Console, Group, RenderableType
@@ -26,7 +21,12 @@ from rich.text import Text
 from ..logo import SMALL, art
 from ..profiling.card import CardHandoff, ProfileCard, load_profile_card
 from ..scheduling.control import SLO
-from .braille import BraillePlot, BrailleSeries, ReferenceLine
+from ..terminal.braille import BraillePlot, BrailleSeries, ReferenceLine
+from ..terminal.console import no_color_active
+from ..terminal.keys import KeyReader as KeyReader
+from ..terminal.keys import KeyStream as KeyStream
+from ..terminal.keys import PosixKeyReader as PosixKeyReader
+from ..terminal.keys import RawTerminal as RawTerminal
 from .cards import BundledCard, list_bundled_cards, load_bundled_card
 from .report import (
     FleetTarget,
@@ -77,100 +77,6 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
 _IGNORED_DIRS = frozenset({".git", ".venv", "__pycache__", "node_modules", ".mypy_cache"})
 
 
-class KeyReader(Protocol):
-    """Source of normalized single-keystroke events for `WhatIfStudio`."""
-
-    def read_key(self, timeout_s: float = 0.25) -> str | None:
-        """Next normalized key token, or `None` when timed out or exhausted."""
-
-
-class KeyStream:
-    """Deterministic in-memory `KeyReader` for headless tests."""
-
-    def __init__(self, keys: Sequence[str]) -> None:
-        self._keys = list(keys)
-        self._index = 0
-
-    def read_key(self, timeout_s: float = 0.25) -> str | None:
-        """Return the next scripted key token, or `'q'` once the stream ends."""
-        _ = timeout_s
-        if self._index >= len(self._keys):
-            return "q"
-        token = self._keys[self._index]
-        self._index += 1
-        return token
-
-
-class RawTerminal(contextlib.AbstractContextManager["RawTerminal"]):
-    """Context manager putting a TTY file descriptor into cbreak mode with guaranteed restore."""
-
-    def __init__(self, stream: TextIO | None = None) -> None:
-        self._stream = sys.stdin if stream is None else stream
-        self._fd: int | None = None
-        self._saved: list[Any] | None = None
-
-    def __enter__(self) -> RawTerminal:
-        if hasattr(self._stream, "isatty") and self._stream.isatty():
-            fd = self._stream.fileno()
-            saved = termios.tcgetattr(fd)
-            try:
-                tty.setcbreak(fd)
-            except BaseException:
-                termios.tcsetattr(fd, termios.TCSADRAIN, saved)
-                raise
-            self._saved = saved
-            self._fd = fd
-        return self
-
-    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        _ = (exc_type, exc, tb)
-        if self._fd is not None and self._saved is not None:
-            fd, saved = self._fd, self._saved
-            try:
-                termios.tcsetattr(fd, termios.TCSADRAIN, saved)
-            finally:
-                self._fd = None
-                self._saved = None
-
-
-class PosixKeyReader:
-    """Non-blocking POSIX `KeyReader` decoding arrow and editing escape sequences."""
-
-    def __init__(self, stream: TextIO | None = None) -> None:
-        self._stream = sys.stdin if stream is None else stream
-
-    def read_key(self, timeout_s: float = 0.25) -> str | None:
-        """Read and normalize one keystroke from the cbreak terminal descriptor."""
-        fd = self._stream.fileno()
-        ready, _, _ = select.select([fd], [], [], max(0.0, timeout_s))
-        if not ready:
-            return None
-        ch = os.read(fd, 1).decode("utf-8", errors="ignore")
-        if not ch:
-            return "q"
-        if ch == "\x03":
-            raise KeyboardInterrupt
-        if ch in ("\r", "\n"):
-            return "ENTER"
-        if ch in ("\x7f", "\x08"):
-            return "BACKSPACE"
-        if ch == "\t":
-            return "TAB"
-        if ch == "\x1b":
-            more, _, _ = select.select([fd], [], [], 0.02)
-            if not more:
-                return "ESC"
-            seq = os.read(fd, 2).decode("utf-8", errors="ignore")
-            mapping = {
-                "[A": "UP",
-                "[B": "DOWN",
-                "[C": "RIGHT",
-                "[D": "LEFT",
-            }
-            return mapping.get(seq, "ESC")
-        return ch
-
-
 @dataclass(frozen=True)
 class WorkspaceDiscovery:
     """Local artifacts discovered when `narwhal what-if` starts in a workspace."""
@@ -194,7 +100,7 @@ def _is_sensitive_name(name: str) -> bool:
 
 
 def discover_workspace(root: Path | None = None, *, max_depth: int = 3) -> WorkspaceDiscovery:
-    """Scan a workspace directory for local profile cards, journals, traces, and fleet files."""
+    """Discover local profile cards, journals, traces, and fleet manifests under `root`."""
     base = (Path.cwd() if root is None else Path(root)).resolve()
     cards: list[Path] = []
     journals: list[Path] = []
@@ -239,7 +145,7 @@ def discover_workspace(root: Path | None = None, *, max_depth: int = 3) -> Works
 
 
 def detect_trace_format(path: Path) -> str:
-    """Infer one of `TRACE_FORMATS` from a file's extension and first non-empty record."""
+    """Infer the `TRACE_FORMATS` entry for `path` from its suffix and first non-empty line."""
     suffix = path.suffix.lower()
     with path.open(encoding="utf-8") as handle:
         first_line = ""
@@ -274,7 +180,7 @@ def detect_trace_format(path: Path) -> str:
 
 
 def fuzzy_match_commands(query: str) -> tuple[str, ...]:
-    """Ordered slash commands matching a typed query prefix or subsequence."""
+    """Return slash commands that match `query` by prefix, substring, or subsequence."""
     needle = query.strip().lstrip("/").lower()
     if not needle:
         return tuple(cmd for cmd, _ in SLASH_COMMANDS)
@@ -301,7 +207,7 @@ def _default_bundled(catalog: Sequence[BundledCard]) -> BundledCard:
 
 
 class WhatIfStudio:
-    """Interactive Rich + termios flight deck for counterfactual fleet simulation."""
+    """Interactive terminal studio for counterfactual fleet simulation."""
 
     def __init__(
         self,
@@ -373,7 +279,7 @@ class WhatIfStudio:
         self.status_message = "Ready. Press / for commands or q to quit."
         self.last_clipboard_markdown = ""
 
-        no_color_env = bool(os.environ.get("NO_COLOR"))
+        no_color_env = no_color_active()
         self.console = (
             Console(no_color=no_color_env, color_system=None if no_color_env else "auto")
             if console is None
@@ -393,13 +299,13 @@ class WhatIfStudio:
 
     @property
     def catalog(self) -> tuple[BundledCard, ...]:
-        """Lazily verified catalog of bundled profile cards."""
+        """Bundled profile cards loaded and verified on first access."""
         if self._catalog is None:
             self._catalog = list_bundled_cards()
         return self._catalog
 
     def _no_color(self) -> bool:
-        return bool(self.console.no_color or os.environ.get("NO_COLOR"))
+        return bool(self.console.no_color or no_color_active())
 
     def _all_picker_cards(self) -> list[tuple[str, ProfileCard]]:
         items = list(self._extra_cards)
@@ -974,7 +880,7 @@ class WhatIfStudio:
         return Group(header_block, ribbon, center_block, score, prompt)
 
     def render_frame(self) -> Panel:
-        """Build the current Rich `Panel` frame fitted strictly to console dimensions."""
+        """Render the current studio view into a Rich `Panel` sized to the console."""
         width = max(40, self.console.width)
         height = max(18, self.console.height)
         inner_w = max(36, width - 4)
@@ -1010,7 +916,7 @@ class WhatIfStudio:
             del self.rendered_frames[0]
 
     def run(self) -> CounterfactualReport:
-        """Run the interactive studio event loop and guarantee terminal mode restoration."""
+        """Run the studio loop, restore terminal settings on exit, and return the report."""
         term_ctx: contextlib.AbstractContextManager[Any] = (
             RawTerminal(self._stdin) if self._owns_termios else contextlib.nullcontext()
         )

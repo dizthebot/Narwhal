@@ -231,21 +231,144 @@ def test_export_finished_reads_the_job_conditions(job, done):
 
 def test_fleet_request_parses_the_value_it_writes():
     request = fleet.Request(NONCE, "drain", ("n2",), 120.0)
+    join_entry = {
+        "iid": "n5",
+        "url": "http://n5:8000",
+        "role": "decode",
+        "attestation_url": "http://n5:8010/v1/attestation",
+    }
+    join_request = fleet.Request(NONCE, "join", entry=join_entry)
 
     assert fleet.Request.parse(request.value()) == request
+    assert "entry" not in json.loads(request.value())
+    assert fleet.Request.parse(join_request.value()) == join_request
+    assert fleet.Request.parse(fleet.Request(NONCE, "join", ("n5",)).value()) == fleet.Request(
+        NONCE, "join", ("n5",)
+    )
+    remove_request = fleet.Request(NONCE, "remove", ("n2",), 120.0)
+    assert fleet.Request.parse(remove_request.value()) == remove_request
+    wave_request = fleet.Request(NONCE, "drain", deadline_s=600.0, wave=True)
+    assert fleet.Request.parse(wave_request.value()) == wave_request
+    assert json.loads(wave_request.value())["wave"] is True
+    assert "wave" not in json.loads(request.value())
+    restart_request = fleet.Request(NONCE, "restart", ("n2",), 120.0)
+    assert fleet.Request.parse(restart_request.value()) == restart_request
+
+
+def test_fleet_request_carries_router_role_and_allow_outage_and_detects_stale_controller():
+    router_req = fleet.Request(NONCE, "restart", role="router")
+    standby_req = fleet.Request(NONCE, "restart", role="standby-router", allow_outage=True)
+
+    assert fleet.Request.parse(router_req.value()) == router_req
+    assert json.loads(router_req.value())["role"] == "router"
+    assert "allowOutage" not in json.loads(router_req.value())
+    assert fleet.Request.parse(standby_req.value()) == standby_req
+    assert json.loads(standby_req.value())["allowOutage"] is True
+
+    for invalid_kwargs, match in (
+        ({"verb": "restart", "role": "engine-1"}, "router or standby-router"),
+        ({"verb": "drain", "engines": ("n1",), "role": "router"}, "restart only"),
+        ({"verb": "restart", "engines": ("n1",), "role": "router"}, "does not take an engine"),
+        ({"verb": "restart", "deadline_s": 30.0, "role": "router"}, "deadlineS"),
+        ({"verb": "restart", "engines": ("n1",), "allow_outage": True}, "role"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            fleet.Request(NONCE, **invalid_kwargs)
+
+    assert fleet.ROUTER_RESTART_RELEASE == "0.66.0"
+    assert fleet.stale_controller_error(
+        "restart",
+        "narwhal.ai/fleet-request holds only nonce, verb, engines, deadlineS, entry and wave",
+        role="router",
+    )
+    assert (
+        fleet.required_controller_release("restart", role="router") == fleet.ROUTER_RESTART_RELEASE
+    )
+
+
+def test_fleet_request_enforces_size_limit_on_join_entry():
+    huge = {
+        "iid": "n5",
+        "url": "http://" + "a" * fleet.REQUEST_MAX_BYTES + ":8000",
+        "role": "decode",
+    }
+
+    with pytest.raises(ValueError, match=f"{fleet.REQUEST_MAX_BYTES} bytes"):
+        fleet.Request(NONCE, "join", entry=huge)
+    with pytest.raises(ValueError, match=f"{fleet.REQUEST_MAX_BYTES} bytes"):
+        fleet.Request.parse("x" * (fleet.REQUEST_MAX_BYTES + 1))
 
 
 @pytest.mark.parametrize(
-    ("verb", "engines", "deadline", "cause"),
+    ("verb", "engines", "deadline", "entry", "cause"),
     [
-        ("restart", (), None, "verb must be one of"),
-        ("drain", (), None, "drain names at least one engine"),
-        ("status", ("n1",), None, "status names no engine"),
-        ("readmit", ("n 1",), None, "engine IDs"),
-        ("readmit", ("n1", "n1"), None, "each engine once"),
-        ("readmit", ("n1",), 10.0, "drain only"),
-        ("drain", ("n1",), 0.0, "positive seconds"),
-        ("drain", ("n1",), math.inf, "positive seconds"),
+        ("explode", (), None, None, "verb must be one of"),
+        ("drain", (), None, None, "drain names at least one engine"),
+        ("status", ("n1",), None, None, "status names no engine"),
+        ("readmit", ("n 1",), None, None, "engine IDs"),
+        ("readmit", ("n1", "n1"), None, None, "each engine once"),
+        ("readmit", ("n1",), 10.0, None, "drain, remove or restart only"),
+        ("drain", ("n1",), 0.0, None, "positive seconds"),
+        ("drain", ("n1",), math.inf, None, "positive seconds"),
+        ("remove", (), None, None, "remove names one engine"),
+        ("remove", ("n1", "n2"), None, None, "remove names one engine"),
+        ("remove", ("n1:0",), None, None, "remove engine ID"),
+        ("remove", (".",), None, None, "engine ID"),
+        ("remove", ("..",), None, None, "engine ID"),
+        ("restart", (), None, None, "restart names one engine"),
+        ("restart", ("n1", "n2"), None, None, "restart names one engine"),
+        ("restart", ("n1:0",), None, None, "restart engine ID"),
+        (
+            "restart",
+            ("n1",),
+            None,
+            {"iid": "n1", "url": "http://n1:8000"},
+            "join only",
+        ),
+        (
+            "remove",
+            ("n1",),
+            None,
+            {"iid": "n1", "url": "http://n1:8000"},
+            "join only",
+        ),
+        ("join", (), None, None, "join names one engine or sets entry"),
+        ("join", ("n1", "n2"), None, None, "join names one engine or sets entry"),
+        (
+            "join",
+            ("n1",),
+            None,
+            {"iid": "n1", "url": "http://n1:8000"},
+            "not both",
+        ),
+        (
+            "drain",
+            ("n1",),
+            None,
+            {"iid": "n1", "url": "http://n1:8000"},
+            "join only",
+        ),
+        (
+            "join",
+            (),
+            None,
+            {"iid": "n1", "url": "${NODE_1_URL}"},
+            "environment variables",
+        ),
+        (
+            "join",
+            (),
+            None,
+            {"iid": "n1", "url": "https://n1:8000"},
+            "http://",
+        ),
+        (
+            "join",
+            (),
+            None,
+            {"iid": "n 1", "url": "http://n1:8000"},
+            "iid",
+        ),
     ],
     ids=[
         "verb",
@@ -256,11 +379,45 @@ def test_fleet_request_parses_the_value_it_writes():
         "deadline-verb",
         "zero",
         "inf",
+        "remove-empty",
+        "remove-two",
+        "remove-colon",
+        "remove-dot",
+        "remove-dotdot",
+        "restart-empty",
+        "restart-two",
+        "restart-colon",
+        "restart-entry",
+        "remove-entry",
+        "join-empty",
+        "join-two",
+        "join-both",
+        "entry-verb",
+        "entry-env",
+        "entry-scheme",
+        "entry-iid",
     ],
 )
-def test_fleet_request_refuses_a_request_the_router_cannot_run(verb, engines, deadline, cause):
+def test_fleet_request_refuses_a_request_the_router_cannot_run(
+    verb, engines, deadline, entry, cause
+):
     with pytest.raises(ValueError, match=cause):
-        fleet.Request(NONCE, verb, engines, deadline)
+        fleet.Request(NONCE, verb, engines, deadline, entry)
+
+
+@pytest.mark.parametrize(
+    ("verb", "engines", "cause"),
+    [
+        ("status", (), "drain only"),
+        ("readmit", ("n1",), "drain only"),
+        ("restart", ("n1",), "drain only"),
+        ("drain", ("n1",), "no engine"),
+    ],
+    ids=["status-wave", "readmit-wave", "restart-wave", "drain-wave-with-engine"],
+)
+def test_fleet_request_refuses_an_invalid_wave_combination(verb, engines, cause):
+    with pytest.raises(ValueError, match=cause):
+        fleet.Request(NONCE, verb, engines, wave=True)
 
 
 @pytest.mark.parametrize(
@@ -275,8 +432,10 @@ def test_fleet_request_refuses_a_request_the_router_cannot_run(verb, engines, de
             "number",
         ),
         (json.dumps({"nonce": 5, "verb": "status"}), "nonce"),
+        (json.dumps({"nonce": NONCE, "verb": "join", "entry": ["n1"]}), "entry must be"),
+        (json.dumps({"nonce": NONCE, "verb": "drain", "wave": "yes"}), "wave must be"),
     ],
-    ids=["type", "json", "field", "engines", "deadline", "nonce"],
+    ids=["type", "json", "field", "engines", "deadline", "nonce", "entry-type", "wave-type"],
 )
 def test_fleet_request_parse_refuses_a_malformed_annotation(text, cause):
     with pytest.raises(ValueError, match=cause):
@@ -307,3 +466,97 @@ def test_fleet_kept_keeps_the_newest_answers_and_one_in_flight():
     answers = [{"nonce": "flying"}, *({"nonce": str(n), "result": "{}"} for n in range(5))]
 
     assert [a["nonce"] for a in fleet.kept(answers)] == ["flying", "2", "3", "4"]
+
+
+def test_fleet_request_carries_wait_and_detects_stale_controller():
+    drain_wait = fleet.Request(NONCE, "drain", ("n1",), 120.0, wait=True)
+    wave_wait = fleet.Request(NONCE, "drain", deadline_s=600.0, wave=True, wait=True)
+    remove_wait = fleet.Request(NONCE, "remove", ("n1",), 120.0, wait=True)
+    plain_drain = fleet.Request(NONCE, "drain", ("n1",), 120.0)
+
+    assert fleet.Request.parse(drain_wait.value()) == drain_wait
+    assert json.loads(drain_wait.value())["wait"] is True
+    assert "wait" not in json.loads(plain_drain.value())
+    assert fleet.Request.parse(wave_wait.value()) == wave_wait
+    assert fleet.Request.parse(remove_wait.value()) == remove_wait
+
+    for bad_verb, engines in (
+        ("status", ()),
+        ("readmit", ("n1",)),
+        ("join", ("n1",)),
+        ("restart", ("n1",)),
+        ("reset", ()),
+    ):
+        with pytest.raises(ValueError, match="drain or remove only"):
+            fleet.Request(NONCE, bad_verb, engines, wait=True)
+
+    with pytest.raises(ValueError, match="wait must be a boolean"):
+        fleet.Request.parse(
+            json.dumps({"nonce": NONCE, "verb": "drain", "engines": ["n1"], "wait": "yes"})
+        )
+
+    assert fleet.JOIN_RELEASE == "0.66.0"
+    assert fleet.stale_controller_error(
+        "drain",
+        "narwhal-inference.com/fleet-request holds only nonce, verb, engines and deadlineS",
+        wait=True,
+    )
+    assert fleet.stale_controller_error(
+        "remove",
+        "narwhal-inference.com/fleet-request holds only nonce, verb, engines, deadlineS, entry, "
+        "wave, role and allowOutage",
+        wait=True,
+    )
+    assert fleet.required_controller_release("drain", wait=True) == "0.66.0"
+
+    timed_wait = fleet.Request(NONCE, "drain", ("n1",), 300.0, wait=True, timeout_s=900.0)
+    max_deadline_wait = fleet.Request(
+        NONCE, "drain", ("n1",), 86400.0, wait=True, timeout_s=86520.0
+    )
+    assert fleet.Request.parse(timed_wait.value()) == timed_wait
+    assert fleet.Request.parse(max_deadline_wait.value()) == max_deadline_wait
+    assert json.loads(timed_wait.value())["timeoutS"] == 900.0
+    assert "timeoutS" not in json.loads(plain_drain.value())
+    assert "timeoutS" not in json.loads(drain_wait.value())
+
+    with pytest.raises(ValueError, match="timeoutS goes with wait only"):
+        fleet.Request(NONCE, "drain", ("n1",), 120.0, wait=False, timeout_s=60.0)
+    for bad_timeout in (0.0, -5.0, float("inf")):
+        with pytest.raises(ValueError, match="timeoutS must be positive"):
+            fleet.Request(NONCE, "drain", ("n1",), 120.0, wait=True, timeout_s=bad_timeout)
+    with pytest.raises(ValueError, match="timeoutS"):
+        fleet.Request.parse(
+            json.dumps(
+                {"nonce": NONCE, "verb": "drain", "engines": ["n1"], "wait": True, "timeoutS": True}
+            )
+        )
+
+
+def test_watch_request_parses_the_value_it_writes_and_validates_bounds():
+    bounded = fleet.WatchRequest(NONCE, interval_s=1.5, ttl_s=30.0, samples=2)
+    stop = fleet.WatchRequest(NONCE, interval_s=1.0, ttl_s=0.0)
+
+    assert fleet.WatchRequest.parse(bounded.value()) == bounded
+    assert json.loads(bounded.value()) == {
+        "nonce": NONCE,
+        "intervalS": 1.5,
+        "ttlS": 30.0,
+        "samples": 2,
+    }
+    assert fleet.WatchRequest.parse(stop.value()) == stop
+    assert "samples" not in json.loads(stop.value())
+
+    for bad, match in (
+        ({"nonce": "bad"}, "nonce"),
+        ({"nonce": NONCE, "intervalS": 0}, "intervalS"),
+        ({"nonce": NONCE, "intervalS": True}, "intervalS"),
+        ({"nonce": NONCE, "ttlS": -1}, "ttlS"),
+        ({"nonce": NONCE, "samples": 0}, "samples"),
+        ({"nonce": NONCE, "samples": True}, "samples"),
+        ({"nonce": NONCE, "extra": 1}, "holds only"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            fleet.WatchRequest.parse(json.dumps({"intervalS": 1.0, "ttlS": 10.0, **bad}))
+
+    with pytest.raises(ValueError, match="bytes"):
+        fleet.WatchRequest.parse("x" * (fleet.WATCH_MAX_BYTES + 1))

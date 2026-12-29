@@ -1,4 +1,4 @@
-"""Inputs of an SSH deployment and the settings of its router pair."""
+"""Stage input validation and router-pair settings for SSH deployments."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ from ..pipeline.runner.contract import Input
 from ..provision import discovery
 from ..remote import mount_layout
 from ..spec import router_settings
-from ..spec.hosts import Host
+from ..spec.hosts import ROUTER_ROLES, Host
 from ..spec.inputs import (
     CALIBRATION,
     FABRIC_TEST,
@@ -70,11 +70,12 @@ _LOOPBACK = re.compile(r"localhost|127\.[0-9.]+|::1|\[::1\]")
 _PORT_RANGE = re.compile(r"([0-9]{1,5})-([0-9]{1,5})")
 _UNBOUND = re.compile(r"[:,\x00-\x1f\x7f]").search
 _IMAGE = re.compile(r"(?:sha256:|[^\s]+@sha256:)[0-9a-f]{64}")
+_NODE_VAR = re.compile(r"^NARWHAL_NODE_[0-9]+_")
 
 
 @dataclass(frozen=True)
 class Pair:
-    """Addresses and HAProxy image of a router pair."""
+    """URLs, listener bindings, and HAProxy image for a router pair."""
 
     standby_url: str
     balancer_url: str
@@ -109,7 +110,7 @@ def _wildcard(host: str) -> bool:
 
 
 def paired(env: Mapping[str, str]) -> bool:
-    """Whether the fleet runs a standby router."""
+    """Return True when the fleet configures a standby router."""
     return bool(env.get("NARWHAL_STANDBY_ROUTER_SSH"))
 
 
@@ -120,7 +121,7 @@ SINGLE_ROUTER = (
 
 
 def pair(env: Mapping[str, str]) -> Pair:
-    """Router pair settings of the fleet, refused with every problem named."""
+    """Validate and return the fleet's router-pair settings."""
     problems: list[str] = []
     primary = _origin(env, "NARWHAL_ROUTER_URL", "the primary router", [])
     standby = _origin(env, "NARWHAL_STANDBY_ROUTER_URL", "the standby router", problems)
@@ -228,7 +229,7 @@ _ROLE_NAMES = {
 
 
 def survival(env: Mapping[str, str]) -> str:
-    """Note on the host losses that the routers of the fleet survive."""
+    """Describe which single-host failures the fleet's routers can survive."""
     if not paired(env):
         return SINGLE_ROUTER
     hosts = discovery.derive_hosts(env)
@@ -309,7 +310,7 @@ def _is_ip(text: str) -> bool:
 
 
 def inputs(env: Mapping[str, str], trial: capacity.Snapshot | None = None) -> dict[str, Input]:
-    """Digested inputs of every stage, refused with every problem of the fleet named."""
+    """Validate fleet settings and return digested `Input` records for every stage."""
     problems: list[str] = []
     if trial is not None:
         try:
@@ -496,12 +497,19 @@ def inputs(env: Mapping[str, str], trial: capacity.Snapshot | None = None) -> di
         for name, value in env.items()
         if name.startswith("NARWHAL_") and claimed_by(name) is None
     }
+    try:
+        intra_host_sensitive = bool(backend.engine_launcher().intra_host_environment)
+    except ValueError:
+        intra_host_sensitive = False
+    destination_instances, discovery_instances = _sliced_inputs(
+        env, hosts, discovered, intra_host_sensitive
+    )
     source = "environment"
     return {
         "access": Input.value(access, "NARWHAL_SSH_KNOWN_HOSTS and the password variables"),
-        "destinations": Input.value(destinations, DESTINATIONS),
+        "destinations": Input.value(destinations, DESTINATIONS, instances=destination_instances),
         "router_hosts": Input.value(router_hosts, DESTINATIONS),
-        "discovery": Input.value(discovered, source),
+        "discovery": Input.value(discovered, source, instances=discovery_instances),
         "model": Input.value(model, source if model else "no NARWHAL_MODEL_SOURCE"),
         "release": Input.value(_values(env, RELEASE), "spec.release"),
         "slo": Input.value(_values(env, (*SLO, router_settings.ENV)), source),
@@ -537,8 +545,69 @@ def inputs(env: Mapping[str, str], trial: capacity.Snapshot | None = None) -> di
 DESTINATIONS = "the SSH destination variables"
 
 
+def _sliced_inputs(
+    env: Mapping[str, str],
+    hosts: Sequence[Host],
+    discovered: Mapping[str, str],
+    intra_host_sensitive: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    router_host_ids = {host.id for host in hosts if set(host.roles) & set(ROUTER_ROLES)}
+    engine_hosts = [host for host in hosts if any(r.startswith("engine-") for r in host.roles)]
+    destination_instances: dict[str, Any] = {}
+    discovery_instances: dict[str, Any] = {}
+
+    def engine_discovered(role: str) -> dict[str, str]:
+        prefix = f"NARWHAL_NODE_{node_number(role)}_"
+        return {
+            name: value
+            for name, value in discovered.items()
+            if not _NODE_VAR.match(name) or name.startswith(prefix)
+        }
+
+    for host in hosts:
+        host_engines = [role for role in host.roles if role.startswith("engine-")]
+        destination_instances[f"H:{host.id}"] = {
+            "ssh": env[host.ssh_env],
+            "has_engine": bool(host_engines),
+        }
+        for role in host_engines:
+            dest_slice: dict[str, Any] = {
+                "host": host.id,
+                "ssh": env[host.ssh_env],
+                "colocated": len(host_engines) > 1,
+            }
+            if intra_host_sensitive:
+                dest_slice["single_host"] = len(engine_hosts) == 1
+            destination_instances[f"E:{role}"] = dest_slice
+            destination_instances[f"G:{role}"] = dest_slice
+            disc_slice = engine_discovered(role)
+            discovery_instances[f"E:{role}"] = disc_slice
+            discovery_instances[f"G:{role}"] = disc_slice
+        if host.id not in router_host_ids:
+            discovery_instances[f"H:{host.id}"] = {
+                role: engine_discovered(role) for role in host_engines
+            }
+    for src in engine_hosts:
+        for dst in engine_hosts:
+            if src.id == dst.id:
+                continue
+            edge = f"{src.id}-to-{dst.id}"
+            destination_instances[f"X:{edge}"] = {
+                h.id: {
+                    "ssh": env[h.ssh_env],
+                    "roles": [r for r in h.roles if r.startswith("engine-")],
+                }
+                for h in (src, dst)
+            }
+            discovery_instances[f"X:{edge}"] = {
+                h.id: {r: engine_discovered(r) for r in h.roles if r.startswith("engine-")}
+                for h in (src, dst)
+            }
+    return destination_instances, discovery_instances
+
+
 def placed(env: Mapping[str, str], hosts: Sequence[Host], *, engines: bool) -> dict[str, Any]:
-    """SSH destination and roles of each host, for engine roles or for the other roles."""
+    """Return each host's SSH destination and either engine roles or non-engine roles."""
     found: dict[str, Any] = {}
     for host in hosts:
         roles = [role for role in host.roles if role.startswith("engine-") == engines]
@@ -548,7 +617,7 @@ def placed(env: Mapping[str, str], hosts: Sequence[Host], *, engines: bool) -> d
 
 
 def model_inputs(env: Mapping[str, str], hosts: Sequence[Host]) -> dict[str, Any] | None:
-    """Model source settings with the tree and directory of each engine, None without a source."""
+    """Build model-source stage inputs with each engine's tree and directory, or None."""
     found = model_fetch.source(env)
     if found is None:
         return None

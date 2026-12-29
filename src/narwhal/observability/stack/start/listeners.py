@@ -1,4 +1,4 @@
-"""Availability checks and owner lookup for the listeners of the stack services."""
+"""Availability checks and owner lookup for monitoring stack listeners."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import re
 import socket
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from .services import (
     COMMAND_TIMEOUT_S,
@@ -15,12 +15,13 @@ from .services import (
     Service,
     StartupError,
     configured_listener,
+    stack_services,
 )
 from .stack import Runner, Stack
 
 
 def listener_available(listener: Listener) -> bool:
-    """Whether every address of a listener is free to bind."""
+    """Return True when every resolved address of `listener` is free to bind."""
     try:
         addresses = socket.getaddrinfo(
             listener.host,
@@ -53,7 +54,7 @@ def listener_available(listener: Listener) -> bool:
 
 
 def listener_owner(listener: Listener, runner: Runner = subprocess.run) -> str:
-    """Description of the process, socket unit or container that holds a listener."""
+    """Identify the process, systemd socket unit, or container binding `listener`."""
     try:
         result = runner(
             ["ss", "-H", "-ltnp", f"sport = :{listener.port}"],
@@ -121,7 +122,7 @@ def _line_mentions_listener(line: str, listener: Listener) -> bool:
 
 
 def _listener_hosts(listener: Listener) -> set[str]:
-    """Host of a listener and the addresses that it resolves to."""
+    """Return the configured host string and resolved IP addresses for `listener`."""
     host = listener.host.strip("[]")
     hosts = {host}
     try:
@@ -147,7 +148,7 @@ def _ss_line_matches_listener(line: str, listener: Listener) -> bool:
 
 
 def _address_matches_listener(value: str, listener: Listener) -> bool:
-    """Whether a host:port value names the listener on its host or on a wildcard address."""
+    """Return True when `value` matches `listener` directly or via a wildcard address."""
     if value.startswith("["):
         end = value.find("]")
         if end < 0 or value[end + 1 : end + 2] != ":":
@@ -165,8 +166,31 @@ def _address_matches_listener(value: str, listener: Listener) -> bool:
     return host in expected or host in wildcards or bool(expected & wildcards)
 
 
+def _container_listeners(config: Mapping[str, object]) -> set[str]:
+    labels = config.get("Labels")
+    if isinstance(labels, Mapping):
+        service = labels.get("com.docker.compose.service")
+        if service in {"prometheus", "grafana", "renderer"}:
+            configured = configured_listener(config, str(service))
+            return {configured} if configured else set()
+    env_raw = config.get("Env")
+    env_entries = [str(item) for item in env_raw] if isinstance(env_raw, list) else []
+    image = str(config.get("Image", "")).lower()
+    listeners = {configured_listener(config, "prometheus")}
+    if "grafana-image-renderer" in image or any(
+        entry.startswith("SERVER_ADDR=") for entry in env_entries
+    ):
+        listeners.add(configured_listener(config, "renderer"))
+    if ("grafana" in image and "grafana-image-renderer" not in image) or any(
+        entry.startswith(("GF_SERVER_HTTP_ADDR=", "GF_SERVER_HTTP_PORT=")) for entry in env_entries
+    ):
+        listeners.add(configured_listener(config, "grafana"))
+    listeners.discard("")
+    return listeners
+
+
 def _docker_listener_owner(listener: Listener, runner: Runner) -> str:
-    """Description of the host-network container configured with a listener, or an empty string."""
+    """Describe any host-network Docker container configured for `listener`."""
     try:
         listed = runner(
             ["docker", "ps", "--quiet"],
@@ -195,10 +219,7 @@ def _docker_listener_owner(listener: Listener, runner: Runner) -> str:
         if document.get("HostConfig", {}).get("NetworkMode") != "host":
             continue
         config = document.get("Config", {})
-        if listener.display in {
-            configured_listener(config, "prometheus"),
-            configured_listener(config, "grafana"),
-        }:
+        if isinstance(config, Mapping) and listener.display in _container_listeners(config):
             name = str(document.get("Name", "")).lstrip("/") or "unnamed"
             image = str(config.get("Image", "unknown"))
             cid = str(document.get("Id", ""))[:12]
@@ -223,8 +244,8 @@ def check_listeners(
     available: Callable[[Listener], bool] = listener_available,
     owner: Callable[[Listener], str] = listener_owner,
 ) -> None:
-    """Fail the startup when a listener is held outside the container of this Compose project."""
-    for service in services:
+    """Raise `StartupError` if an external process occupies any service listener."""
+    for service in stack_services(services):
         if available(service.listener):
             continue
         if _current_project_owns(service, stack):

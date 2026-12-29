@@ -1,4 +1,4 @@
-"""Send prompts through a local fleet's router (`narwhal dev ask`)."""
+"""Prompt client for a local fleet router (`narwhal dev ask`)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -37,7 +38,7 @@ PROMPTS = (
 
 @dataclass(frozen=True)
 class Answer:
-    """Outcome of one streamed request: the reply, its timings and its token count."""
+    """Reply text, token timings, and token count from one streamed request."""
 
     ok: bool
     text: str = ""
@@ -50,7 +51,7 @@ class Answer:
 
 
 def _body(model: str, prompt: str, max_tokens: int, extra: dict[str, Any]) -> dict[str, Any]:
-    """Streaming chat completion request for one prompt."""
+    """Build the request payload for one streamed chat completion."""
     return {
         **extra,
         "model": model,
@@ -62,7 +63,7 @@ def _body(model: str, prompt: str, max_tokens: int, extra: dict[str, Any]) -> di
 
 
 def _piece(chunk: dict[str, Any]) -> tuple[str, bool]:
-    """Reply text of a stream chunk, and whether the chunk carries output."""
+    """Extract reply text from one stream chunk and report if it carries output."""
     text, output = "", False
     choices = chunk.get("choices")
     for choice in choices if isinstance(choices, list) else []:
@@ -77,9 +78,13 @@ def _piece(chunk: dict[str, Any]) -> tuple[str, bool]:
 
 
 async def ask(
-    client: httpx.AsyncClient, url: str, body: dict[str, Any], clock: Any = time.monotonic
+    client: httpx.AsyncClient,
+    url: str,
+    body: dict[str, Any],
+    clock: Any = time.monotonic,
+    on_text: Callable[[str], None] | None = None,
 ) -> Answer:
-    """Send one streamed chat completion and time its first token and its token interval."""
+    """Send one streamed chat request and measure first-token and inter-token latency."""
     started = clock()
     first = last = None
     text, tokens, request_id = "", None, None
@@ -97,6 +102,8 @@ async def ask(
                     return Answer(False, error=json.dumps(chunk["error"])[:200])
                 piece, output = _piece(chunk)
                 text += piece
+                if piece and on_text is not None:
+                    on_text(piece)
                 if output:
                     last = clock()
                     if first is None:
@@ -124,7 +131,7 @@ async def ask(
 
 
 def percentile(values: list[float], fraction: float) -> float | None:
-    """Nearest-rank percentile of the values, or None without values."""
+    """Return the nearest-rank percentile of `values`, or None when empty."""
     if not values:
         return None
     ordered = sorted(values)
@@ -136,12 +143,12 @@ def _round(value: float | None, digits: int) -> float | None:
 
 
 def _spread(values: list[float]) -> dict[str, float | None]:
-    """Median and 95th percentile of the values."""
+    """Return the median and 95th percentile of `values`."""
     return {"p50": _round(percentile(values, 0.5), 4), "p95": _round(percentile(values, 0.95), 4)}
 
 
 def _rows(journal: Path) -> list[dict]:
-    """Rows at the tail of the journal, newest first."""
+    """Parse JSON objects from the tail of `journal`, newest first."""
     try:
         with journal.open("rb") as stream:
             stream.seek(0, 2)
@@ -161,7 +168,7 @@ def _rows(journal: Path) -> list[dict]:
 
 
 def _legs(journal: Path, request_id: str | None) -> dict[str, Any]:
-    """Engines that served the prefill and the decode of a request, read from the journal."""
+    """Read the prefill and decode engine IDs for `request_id` from `journal`."""
     deadline = time.monotonic() + JOURNAL_WAIT_S
     while request_id is not None:
         for file in reversed(journal_files(journal)):
@@ -175,12 +182,20 @@ def _legs(journal: Path, request_id: str | None) -> dict[str, Any]:
 
 
 async def _many(
-    url: str, bodies: list[dict[str, Any]], concurrency: int, transport: Any
+    url: str,
+    bodies: list[dict[str, Any]],
+    concurrency: int,
+    transport: Any,
+    on_text: Callable[[str], None] | None = None,
+    *,
+    headers: Mapping[str, str] | None = None,
+    timeout_s: float = REQUEST_TIMEOUT_S,
 ) -> tuple[list[Answer], float]:
-    """Send requests at the given concurrency; return answers and elapsed seconds."""
+    """Send requests up to the concurrency limit and return answers with elapsed time."""
     gate = asyncio.Semaphore(concurrency)
     async with httpx.AsyncClient(
-        timeout=REQUEST_TIMEOUT_S,
+        timeout=timeout_s,
+        headers=dict(headers or {}),
         trust_env=False,
         transport=transport,
         limits=httpx.Limits(max_connections=concurrency),
@@ -188,7 +203,7 @@ async def _many(
 
         async def one(body: dict[str, Any]) -> Answer:
             async with gate:
-                return await ask(client, url, body)
+                return await ask(client, url, body, on_text=on_text)
 
         started = time.monotonic()
         answers = await asyncio.gather(*(one(body) for body in bodies))
@@ -203,8 +218,9 @@ def run(
     concurrency: int = 1,
     max_tokens: int = 128,
     transport: Any = None,
+    on_text: Callable[[str], None] | None = None,
 ) -> dict:
-    """Send one prompt and report its reply, or send repeated requests and report their spread."""
+    """Send one prompt or a repeated batch to the router and return the summary."""
     if prompt is None and repeat is None:
         raise ValueError("give a prompt, --repeat for the built-in prompts, or both")
     if (repeat is not None and repeat < 1) or concurrency < 1 or max_tokens < 1:
@@ -226,7 +242,8 @@ def run(
     if repeat is None:
         extra = {"temperature": 0, **extra}
     bodies = [_body(model, text, max_tokens, extra) for text in prompts]
-    answers, seconds = asyncio.run(_many(url, bodies, concurrency, transport))
+    callback = on_text if repeat is None else None
+    answers, seconds = asyncio.run(_many(url, bodies, concurrency, transport, on_text=callback))
     if repeat is None:
         answer = answers[0]
         if not answer.ok:

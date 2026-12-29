@@ -1,20 +1,27 @@
-"""Controller side of fleet requests: status, drain, readmit and reset through the routers."""
+"""Controller execution and status reporting for Kubernetes fleet requests."""
 
 from __future__ import annotations
 
+import contextlib
 import json
+import shlex
 import threading
 import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from narwhal.runtime import kubernetes_api
 from narwhal.runtime.kubernetes_api import (
+    POD,
     KubernetesError,
     NotFound,
 )
 
+from ....fleet import actions as fleet_actions
 from ....fleet import record as fleet_record
+from ....fleet import restart as fleet_restart
 from ...pipeline import run_record
 from ...pipeline.runner.contract import Cancelled, Interrupted, check_directory
 from ...remote import StepFailed
@@ -24,15 +31,16 @@ from .. import objects as kubernetes_objects
 from ..fleet import FLEET_REQUEST
 from ..target import deployment as kubernetes_target
 from ..target.deployment import FLEET
+from ..target.engines import START_SECONDS
 from . import controller as controller_module
-from . import fleets, log, passes, runs
+from . import fleets, log, passes, reconcile, runs
 
 if TYPE_CHECKING:
     from .controller import Controller
 
 
 def _nonce_of(value: object) -> tuple[str, str]:
-    """Nonce and verb of a request value, or empty strings without a valid nonce."""
+    """Extract `(nonce, verb)` from request annotation JSON, or return `("", "")`."""
     try:
         found = json.loads(str(value))
     except ValueError:
@@ -46,7 +54,7 @@ def _nonce_of(value: object) -> tuple[str, str]:
 
 
 class FleetRequests:
-    """Fleet requests of the fleets and their answers in the fleet status."""
+    """Queue and worker for NarwhalFleet operation requests and status answers."""
 
     def __init__(self, controller: Controller) -> None:
         self.controller = controller
@@ -57,13 +65,13 @@ class FleetRequests:
         self._fleet_running: str | None = None
 
     def forget(self, uid: str) -> None:
-        """Drop the time of the last request of a fleet."""
+        """Clear the last request timestamp recorded for a deleted fleet UID."""
         self._fleet_last.pop(uid, None)
 
     def take_fleet_request(
         self, object_key: str, fleet: Mapping[str, Any], *, deleted: bool
     ) -> None:
-        """Queue the fleet request of a fleet event, or refuse it while another request runs."""
+        """Enqueue a new fleet request annotation, or refuse it when another request runs."""
         with self.controller.lock:
             if deleted:
                 self._fleet_pending.pop(object_key, None)
@@ -87,7 +95,7 @@ class FleetRequests:
         self._fleet_wake.set()
 
     def fleet_once(self) -> int:
-        """Serve the pending fleet requests and return the number taken."""
+        """Process rate-eligible pending fleet requests and return the batch count."""
         if not self.controller.lease.valid():
             return 0
         with self.controller.lock:
@@ -111,7 +119,7 @@ class FleetRequests:
         return len(pending)
 
     def _fleet_request(self, fleet: Mapping[str, Any]) -> bool:
-        """Run the fleet request of a fleet and return whether an answer was written."""
+        """Execute one pending fleet request and return True when an answer entered status."""
         uid = fleets.uid(fleet)
         value = ((fleet.get("metadata") or {}).get("annotations") or {}).get(FLEET_REQUEST)
         try:
@@ -156,9 +164,19 @@ class FleetRequests:
                 )
                 self._fleet_answer(fleet, {"nonce": request.nonce, "verb": request.verb})
                 started = datetime.now(UTC).isoformat()
-                document = deployment.routers.fleet_request(
-                    request.nonce, request.verb, request.engines, request.deadline_s
-                )
+                if request.verb == "restart":
+                    document = self._restart_request(fleet, deployment, directory, request)
+                else:
+                    document = deployment.routers.fleet_request(
+                        request.nonce,
+                        request.verb,
+                        request.engines,
+                        request.deadline_s,
+                        request.entry,
+                        wave=request.wave,
+                        wait=request.wait,
+                        timeout_s=request.timeout_s,
+                    )
             except (
                 InputError,
                 KubernetesError,
@@ -208,8 +226,429 @@ class FleetRequests:
             with self.controller.lock:
                 self._fleet_running = None
 
+    def _reconcile_after_pod_delete(
+        self,
+        fleet: Mapping[str, Any],
+        deployment: kubernetes_target.KubernetesDeployment,
+        directory: Path,
+    ) -> str | None:
+        """Run one reconcile pass after pod deletion and return any failure message."""
+        with contextlib.suppress(FileNotFoundError):
+            (directory / reconcile.STALL_FILE).unlink()
+        object_key = kubernetes_api.key(fleet)
+        with self.controller.lock:
+            mark = self.controller._pass_seq
+        self.controller.queue.add(object_key)
+        deadline = self.controller.monotonic() + float(START_SECONDS)
+        while True:
+            with self.controller.lock:
+                has_worker = self.controller._worker_threads > 0
+            if not has_worker:
+                self.controller.work_once(0.0)
+            with self.controller.lock:
+                reconciling = object_key in self.controller._reconciling
+                finished = self.controller._pass_finished.get(object_key)
+            if not reconciling and finished is not None and finished[0] > mark:
+                finished_seq, outcome = finished
+                if (directory / reconcile.STALL_FILE).is_file() or (
+                    outcome is not None and outcome.stalled is not None
+                ):
+                    break
+                if outcome is None or not outcome.retrying:
+                    break
+                mark = finished_seq
+            if not self.controller.lease.valid() or self.controller.monotonic() >= deadline:
+                return "the reconcile pass did not finish in time"
+            deployment.sleep(1.0)
+        stall_path = directory / reconcile.STALL_FILE
+        if stall_path.is_file():
+            stall = json.loads(stall_path.read_text(encoding="utf-8"))
+            return str(stall.get("message") or "a reconcile stage failed")
+        return None
+
+    def _delete_controlled_pod(
+        self,
+        deployment: kubernetes_target.KubernetesDeployment,
+        pod_name: str,
+    ) -> str | None:
+        """Delete a fleet-controlled pod, wait for termination, and return any stop reason."""
+        cluster = deployment.cluster()
+        live_pod = cluster.get(POD, pod_name)
+        if live_pod is None:
+            return "already stopped"
+        if not deployment.controls(cluster, live_pod):
+            raise ValueError(f"pod {pod_name} is not controlled by this NarwhalFleet")
+        old_uid = (live_pod.get("metadata") or {}).get("uid")
+        deployment.remove(cluster, POD, pod_name)
+        stop_deadline = self.controller.monotonic() + 120.0
+        while True:
+            current_pod = cluster.get(POD, pod_name)
+            if current_pod is None or (current_pod.get("metadata") or {}).get("uid") != old_uid:
+                return None
+            if not self.controller.lease.valid() or self.controller.monotonic() >= stop_deadline:
+                raise ValueError(f"pod {pod_name} did not terminate in time")
+            deployment.sleep(1.0)
+
+    def _restart_router_request(
+        self,
+        fleet: Mapping[str, Any],
+        deployment: kubernetes_target.KubernetesDeployment,
+        directory: Path,
+        request: kubernetes_fleet.Request,
+    ) -> dict[str, Any]:
+        """Check readiness, delete the router pod, reconcile the fleet, and check lease state."""
+        role = str(request.role)
+        pod_name = fleet_restart.ROUTER_ROLE_PODS[role]
+        ns = self.controller.namespace
+        outage_flag = " --allow-outage" if request.allow_outage else ""
+        restart_cmd = fleet_restart.kubernetes_command(
+            f"fleet restart --role {shlex.quote(role)}{outage_flag}", ns
+        )
+        deploy_status_cmd = fleet_restart.kubernetes_command("deploy status", ns)
+        fleet_status_cmd = fleet_restart.kubernetes_command("fleet status", ns)
+
+        deployment.recorded("router-start")
+        urls = deployment.routers.router_urls()
+        precheck_doc = deployment.routers.fleet_request(
+            f"{request.nonce}-precheck", "status", (), None
+        )
+        refusal_message, _ = fleet_restart.precheck_router_status(
+            role, precheck_doc, urls, allow_outage=request.allow_outage
+        )
+        if refusal_message:
+            step: dict[str, Any] = {
+                "step": "precheck",
+                "role": role,
+                "outcome": fleet_actions.REFUSED,
+                "error": refusal_message,
+            }
+            return fleet_restart.build_router_document(
+                role,
+                [step],
+                outcome=fleet_actions.REFUSED,
+                router=precheck_doc.get("router"),
+                routers=precheck_doc.get("routers"),
+                error=f"restart {role} precheck: {refusal_message}",
+            )
+
+        steps: list[dict[str, Any]] = []
+        try:
+            stop_reason = self._delete_controlled_pod(deployment, pod_name)
+        except (KubernetesError, OSError, ValueError) as exc:
+            steps.append(
+                {
+                    "step": "stop",
+                    "role": role,
+                    "pod": pod_name,
+                    "outcome": fleet_actions.FAILED,
+                    "error": str(exc),
+                    "continue_with": restart_cmd,
+                }
+            )
+            return fleet_restart.build_router_document(
+                role,
+                steps,
+                outcome=fleet_actions.FAILED,
+                error=f"restart {role} stop: {exc}; continue with: {restart_cmd}",
+                continue_with=restart_cmd,
+            )
+        steps.append(
+            {
+                "step": "stop",
+                "role": role,
+                "pod": pod_name,
+                "outcome": fleet_actions.OK,
+                **({"reason": stop_reason} if stop_reason else {}),
+            }
+        )
+
+        reconcile_error = self._reconcile_after_pod_delete(fleet, deployment, directory)
+        if reconcile_error is not None:
+            steps.append(
+                {
+                    "step": "start",
+                    "role": role,
+                    "pod": pod_name,
+                    "outcome": fleet_actions.FAILED,
+                    "error": reconcile_error,
+                    "continue_with": deploy_status_cmd,
+                }
+            )
+            return fleet_restart.build_router_document(
+                role,
+                steps,
+                outcome=fleet_actions.FAILED,
+                error=(
+                    f"restart {role} start: {reconcile_error}; continue with: {deploy_status_cmd}"
+                ),
+                continue_with=deploy_status_cmd,
+            )
+        steps.append({"step": "start", "role": role, "pod": pod_name, "outcome": fleet_actions.OK})
+
+        paired = len(urls) >= 2
+        verify_doc: dict[str, Any] = {}
+        holder_url: str | None = None
+        shadow_url: str | None = None
+        detail: str | None = "no router holds the lease"
+        verified = False
+        verify_deadline = self.controller.monotonic() + fleet_restart.VERIFY_SECONDS
+        attempt = 0
+        while True:
+            attempt += 1
+            verify_doc = deployment.routers.fleet_request(
+                f"{request.nonce}-verify-{attempt}", "status", (), None
+            )
+            verified, holder_url, shadow_url, detail = fleet_restart.check_router_verified(
+                verify_doc, paired=paired
+            )
+            if verified or self.controller.monotonic() >= verify_deadline or attempt >= 5:
+                break
+            deployment.sleep(1.0)
+
+        if not verified:
+            steps.append(
+                {
+                    "step": "verify",
+                    "role": role,
+                    **({"router": holder_url} if holder_url else {}),
+                    "outcome": fleet_actions.FAILED,
+                    "error": detail,
+                    "continue_with": fleet_status_cmd,
+                }
+            )
+            return fleet_restart.build_router_document(
+                role,
+                steps,
+                outcome=fleet_actions.FAILED,
+                router=holder_url,
+                lease=verify_doc.get("lease"),
+                routers=verify_doc.get("routers"),
+                error=f"restart {role} verify: {detail}; continue with: {fleet_status_cmd}",
+                continue_with=fleet_status_cmd,
+            )
+        steps.append(
+            {
+                "step": "verify",
+                "role": role,
+                **({"router": holder_url} if holder_url else {}),
+                "outcome": fleet_actions.OK,
+                **({"reason": detail} if detail else {}),
+            }
+        )
+        return fleet_restart.build_router_document(
+            role,
+            steps,
+            outcome=fleet_actions.OK,
+            router=holder_url,
+            shadowing=shadow_url,
+            lease=verify_doc.get("lease"),
+            routers=verify_doc.get("routers"),
+        )
+
+    def _restart_request(
+        self,
+        fleet: Mapping[str, Any],
+        deployment: kubernetes_target.KubernetesDeployment,
+        directory: Path,
+        request: kubernetes_fleet.Request,
+    ) -> dict[str, Any]:
+        """Restart one engine or router pod, reconcile the fleet, and check readiness."""
+        if request.role is not None:
+            return self._restart_router_request(fleet, deployment, directory, request)
+        iid = request.engines[0]
+        ns = self.controller.namespace
+        wave_cmd = fleet_restart.kubernetes_command("fleet drain --wave", ns)
+        restart_cmd = fleet_restart.kubernetes_command(f"fleet restart {shlex.quote(iid)}", ns)
+        status_cmd = fleet_restart.kubernetes_command("deploy status", ns)
+        readmit_cmd = fleet_restart.kubernetes_command(f"fleet readmit {shlex.quote(iid)}", ns)
+
+        deployment.recorded("router-start")
+        role, refusal_message, needs_wave = fleet_restart.precheck_run(
+            directory, iid, deployment.env
+        )
+        if refusal_message:
+            cont = wave_cmd if needs_wave else None
+            step: dict[str, Any] = {
+                "step": "precheck",
+                "engine": iid,
+                "outcome": fleet_actions.REFUSED,
+                "error": refusal_message,
+                **({"continue_with": cont} if cont else {}),
+            }
+            return fleet_restart.build_document(
+                iid,
+                [step],
+                outcome=fleet_actions.REFUSED,
+                error=f"restart {iid} precheck: {refusal_message}",
+                continue_with=cont,
+            )
+
+        steps: list[dict[str, Any]] = []
+        drain_doc = deployment.routers.fleet_request(
+            f"{request.nonce}-drain", "drain", (iid,), request.deadline_s, wait=True, restart=True
+        )
+        router = drain_doc.get("router")
+        if drain_doc.get("outcome") != fleet_actions.OK:
+            changes = drain_doc.get("changes") or [{}]
+            cause = str(changes[0].get("error") or drain_doc.get("error") or "drain failed")
+            if (
+                drain_doc.get("outcome") == fleet_actions.REFUSED
+                or "whole_wave" in cause
+                or "whole-wave" in cause
+            ):
+                cont = wave_cmd if "wave" in cause else None
+                step = {
+                    "step": "precheck",
+                    "engine": iid,
+                    **({"router": router} if router else {}),
+                    "outcome": fleet_actions.REFUSED,
+                    "error": cause,
+                    **({"continue_with": cont} if cont else {}),
+                }
+                return fleet_restart.build_document(
+                    iid,
+                    [step],
+                    outcome=fleet_actions.REFUSED,
+                    router=router,
+                    error=f"restart {iid} precheck: {cause}",
+                    continue_with=cont,
+                )
+            step = {
+                "step": "drain",
+                "engine": iid,
+                **({"router": router} if router else {}),
+                "outcome": fleet_actions.FAILED,
+                "error": cause,
+                "continue_with": restart_cmd,
+            }
+            return fleet_restart.build_document(
+                iid,
+                [step],
+                outcome=fleet_actions.FAILED,
+                router=router,
+                error=f"restart {iid} drain: {cause}; continue with: {restart_cmd}",
+                continue_with=restart_cmd,
+            )
+        drain_reason = (drain_doc.get("changes") or [{}])[0].get("reason")
+        steps.append(
+            {
+                "step": "drain",
+                "engine": iid,
+                **({"router": router} if router else {}),
+                "outcome": fleet_actions.OK,
+                **({"reason": drain_reason} if drain_reason else {}),
+            }
+        )
+
+        delete_cmd = f"kubectl delete pod {shlex.quote(role)} --namespace {shlex.quote(ns)}"
+        try:
+            stop_reason = self._delete_controlled_pod(deployment, role)
+        except (KubernetesError, OSError, ValueError) as exc:
+            steps.append(
+                {
+                    "step": "stop",
+                    "engine": iid,
+                    "pod": role,
+                    "outcome": fleet_actions.FAILED,
+                    "error": str(exc),
+                    "continue_with": delete_cmd,
+                }
+            )
+            return fleet_restart.build_document(
+                iid,
+                steps,
+                outcome=fleet_actions.FAILED,
+                router=router,
+                error=f"restart {iid} stop: {exc}; continue with: {delete_cmd}",
+                continue_with=delete_cmd,
+            )
+        steps.append(
+            {
+                "step": "stop",
+                "engine": iid,
+                "pod": role,
+                "outcome": fleet_actions.OK,
+                **({"reason": stop_reason} if stop_reason else {}),
+            }
+        )
+
+        reconcile_error = self._reconcile_after_pod_delete(fleet, deployment, directory)
+        if reconcile_error is not None:
+            steps.append(
+                {
+                    "step": "start",
+                    "engine": iid,
+                    "pod": role,
+                    "outcome": fleet_actions.FAILED,
+                    "error": reconcile_error,
+                    "continue_with": status_cmd,
+                }
+            )
+            return fleet_restart.build_document(
+                iid,
+                steps,
+                outcome=fleet_actions.FAILED,
+                router=router,
+                error=f"restart {iid} start: {reconcile_error}; continue with: {status_cmd}",
+                continue_with=status_cmd,
+            )
+        steps.append({"step": "start", "engine": iid, "pod": role, "outcome": fleet_actions.OK})
+
+        status_doc: dict[str, Any] = {}
+        final_router = router
+        row: Mapping[str, Any] | None = None
+        for attempt in range(3):
+            suffix = "verify" if attempt == 0 else f"verify-{attempt + 1}"
+            status_doc = deployment.routers.fleet_request(
+                f"{request.nonce}-{suffix}", "status", (), None
+            )
+            final_router = status_doc.get("router") or final_router
+            engines = ((status_doc.get("membership") or {}).get("engines")) or []
+            row = next((item for item in engines if item.get("engine") == iid), None)
+            if row is not None and row.get("state") == "active" and row.get("accepts_new"):
+                break
+            if row is None or row.get("state") == "blocked" or attempt == 2:
+                break
+            deployment.sleep(2.0)
+        if row is not None and row.get("state") == "active" and row.get("accepts_new"):
+            steps.append(
+                {
+                    "step": "readmit",
+                    "engine": iid,
+                    **({"router": final_router} if final_router else {}),
+                    "outcome": fleet_actions.OK,
+                }
+            )
+            return fleet_restart.build_document(
+                iid, steps, outcome=fleet_actions.OK, router=final_router
+            )
+        if row is None:
+            cause = str(status_doc.get("error") or f"{iid} is not in router membership")
+        else:
+            placed = "in placement" if row.get("accepts_new") else "out of placement"
+            detail = f": {row['error']}" if row.get("error") else ""
+            cause = f"{iid} is {row.get('state')} ({placed}){detail}"
+        steps.append(
+            {
+                "step": "readmit",
+                "engine": iid,
+                **({"router": final_router} if final_router else {}),
+                "outcome": fleet_actions.FAILED,
+                "error": cause,
+                "continue_with": readmit_cmd,
+            }
+        )
+        return fleet_restart.build_document(
+            iid,
+            steps,
+            outcome=fleet_actions.FAILED,
+            router=final_router,
+            error=f"restart {iid} readmit: {cause}; continue with: {readmit_cmd}",
+            continue_with=readmit_cmd,
+        )
+
     def _fleet_answer(self, fleet: Mapping[str, Any], answer: dict[str, Any]) -> None:
-        """Write the answer to a fleet request to the fleet status."""
+        """Patch a fleet request answer into `status.fleetRequests` on the fleet."""
         uid = fleets.uid(fleet)
         with self.controller.status_lock:
             status = fleet.get("status") if isinstance(fleet.get("status"), dict) else {}
@@ -253,7 +692,7 @@ class FleetRequests:
             self.controller.written[uid] = dict(written.get("status") or {})
 
     def fleet_work(self, stop: threading.Event) -> None:
-        """Serve fleet requests until stopped."""
+        """Run the fleet request worker loop until `stop` is set."""
         while not stop.is_set():
             self._fleet_wake.wait(controller_module.WORK_WAIT_SECONDS)
             try:

@@ -5,9 +5,9 @@ description: "Commands and options for narwhal fleet, with types and defaults."
 
 # `narwhal fleet`
 
-`narwhal fleet` reports the state of a deployed fleet and changes which engines take requests, with five commands: [`status`](#narwhal-fleet-status), [`drain`](#narwhal-fleet-drain), [`readmit`](#narwhal-fleet-readmit), [`reset`](#narwhal-fleet-reset) and [`watch`](#narwhal-fleet-watch). For the tasks, see [Checking fleet state](../../operate/state.md) and [Draining and readmitting engines](../../operate/drain.md).
+`narwhal fleet` inspects a deployed fleet and manages placement or membership. Its eleven commands are [`status`](#narwhal-fleet-status), [`drain`](#narwhal-fleet-drain), [`readmit`](#narwhal-fleet-readmit), [`join`](#narwhal-fleet-join), [`remove`](#narwhal-fleet-remove), [`restart`](#narwhal-fleet-restart), [`reset`](#narwhal-fleet-reset), [`watch`](#narwhal-fleet-watch), [`explain`](#narwhal-fleet-explain), [`logs`](#narwhal-fleet-logs), and [`ask`](#narwhal-fleet-ask). For procedures, see [Checking fleet state](../../operate/state.md), [Draining and readmitting](../../operate/drain.md), [Restarting](../../operate/restart-engines.md), and [Membership](../../operate/membership.md).
 
-Every command acts at the router that holds the lease. On SSH hosts, the command connects to each router in the fleet file through an SSH forward to its host, or calls each `--router` URL directly. It requests `/narwhal/state` from the routers in turn and uses the first that does not return HTTP 503, which a router returns when it does not control the fleet. With more than one router, it repeats the request before each change that it sends. When every router returns 503, the command retries and then reports `no router controls the fleet`. On Kubernetes, the fleet controller runs each request.
+Every command acts at the primary router. On SSH hosts, the command connects through an SSH forward to each router in the fleet file, or calls each `--router` URL directly. It requests `/narwhal/state` from each router in turn and uses the first router that does not return HTTP 503. With more than one router, it repeats that check before each mutating request. When every router returns HTTP 503, the command retries and reports `no router controls the fleet`. On Kubernetes, the fleet controller runs each request.
 
 ## Shared options
 
@@ -15,76 +15,77 @@ Every `narwhal fleet` subcommand accepts these options:
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--format` | `text` or `json` | `text` | Output format. `json` prints one command result document on stdout and all other output on stderr. |
-| `--target` | `ssh` or `kubernetes` | `ssh` | Target that runs the fleet. With `ssh`, the command calls the routers over SSH. With `kubernetes`, the fleet controller runs the request. |
-| `--fleet` | path | narwhal-fleet.yaml when it exists and `--router`, `--namespace` and `--run` are absent | Fleet file that narwhal deploy reads. On SSH hosts, it lists the routers and its secrets file has the control token. On Kubernetes, its metadata.namespace identifies the fleet. |
-| `--run` | path | the fleet's deploy run directory when it exists | Run directory of narwhal deploy run containing the loaded fleet file and action log. |
-| `--router` | string, repeatable | | Base URL of a router to call directly, such as the local end of a tunnel. Applies on SSH hosts and replaces the routers in the fleet file. Repeat the option for each router of a pair. |
+| `--format` | `text` or `json` | `text` | Output format. `json` writes one result document to stdout and sends other output to stderr. |
+| `--target` | `ssh`, `kubernetes` or `local` | workspace target or `ssh` | Deployment target: `ssh`, `kubernetes`, or `local`. |
+| `--fleet` | path | narwhal-fleet.yaml without `--router`, `--namespace`, or `--run` | Fleet manifest for narwhal deploy. Sets SSH routers and secrets, or the Kubernetes metadata.namespace. |
+| `--run` | path | existing run directory for the fleet | Deploy run directory with the loaded fleet manifest and action log. |
+| `--router` | string, repeatable | | Direct router base URL on SSH hosts, overriding fleet-file routers. Repeat for each router in a pair. |
 
 ## `narwhal fleet status`
 
 Print the readiness of each router, the router that holds the lease, the membership and every engine that differs from the fleet file.
 
 ```text
-narwhal fleet status [-h] [--format {text,json}] [--target {ssh,kubernetes}] [--fleet FILE]
+narwhal fleet status [-h] [--format {text,json}] [--target {ssh,kubernetes,local}] [--fleet FILE]
                      [--run RUN] [--router URL] [--namespace NAME] [--timeout SECONDS]
 ```
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--namespace` | string | the namespace of the fleet file or of the run directory | Kubernetes namespace of the fleet. Applies with `--target kubernetes`. |
+| `--namespace` | string | namespace from the fleet file or run directory | Kubernetes namespace for `--target kubernetes`. |
 | `--timeout` | float | 600 | Seconds allowed for each router request and for the response of the fleet controller. |
 
-With `--target ssh`, `status` needs `--fleet` or `--router`, `--run` needs `--fleet`, and `--namespace` is rejected. With `--target kubernetes`, `status` needs `--fleet`, `--namespace` or `--run`, `--router` is rejected, and `--namespace` must equal the `metadata.namespace` of `--fleet` when both are given. On SSH hosts, `status` compares the fleet with the fleet file only when a run directory is set. `--timeout` is positive.
+With `--target ssh`, `status` requires `--fleet` or `--router`, `--run` requires `--fleet`, and `status` rejects `--namespace`. With `--target kubernetes`, `status` requires `--fleet`, `--namespace`, or `--run` and rejects `--router`. When you pass both `--fleet` and `--namespace`, `--namespace` must match `metadata.namespace` in `--fleet`. With `--target local`, `status` reads `--run` (default `runs/dev`) and rejects `--namespace` and `--router`. `status` also reports any active whole-wave restart, its members, and whether it is ready to stop. On SSH hosts, `status` compares the fleet with the fleet file only with a run directory. `--timeout` is positive.
 
 ## `narwhal fleet drain`
 
-Take one engine out of placement with a drain request to the router that controls the fleet.
+Take one engine or the whole fleet out of placement with a drain request to the router that controls the fleet.
 
 ```text
-narwhal fleet drain [-h] [--format {text,json}] [--target {ssh,kubernetes}] [--fleet FILE]
-                    [--run RUN] [--router URL] [--namespace NAME] [--deadline SECONDS] [--wait]
-                    [--timeout SECONDS] ENGINE
+narwhal fleet drain [-h] [--format {text,json}] [--wave] [--target {ssh,kubernetes,local}]
+                    [--fleet FILE] [--run RUN] [--router URL] [--namespace NAME]
+                    [--deadline SECONDS] [--wait] [--timeout SECONDS] [ENGINE]
 ```
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `ENGINE` | string | | Engine ID. |
-| `--namespace` | string | the namespace of the fleet file or of the run directory | Kubernetes namespace of the fleet. Applies with `--target kubernetes`. |
+| `--wave` | flag | | Drain every member engine together as one whole-wave restart. |
+| `--namespace` | string | namespace from the fleet file or run directory | Kubernetes namespace for `--target kubernetes`. |
 | `--deadline` | float | 300 | Drain timeout in seconds, at most 86400. |
-| `--wait` | flag | | Wait until the engine is drained or past its deadline. Applies on SSH hosts. |
+| `--wait` | flag | | Wait until the engine is drained, the wave is ready to stop, or the drain deadline passes. |
 | `--timeout` | float | 600 | Seconds allowed for each router request, for the drain to finish with `--wait` and for the response of the fleet controller. |
 
-The target rules of `status` apply. `--deadline` is positive and at most 86400. `--wait` is rejected with `--target kubernetes`. `--timeout` is positive.
+The target rules of `status` apply. Pass either `ENGINE` or `--wave`, not both. `--deadline` is positive and at most 86400. `--timeout` is positive.
 
-`drain` accepts one engine, because the router refuses a drain while another engine is out of `active`. It prints one line, as `drain <engine> at <router>: <outcome>`, with the reason of the router after an outcome other than `ok`. The line omits ` at <router>` after a failure before the router that controls the fleet was found.
+With `ENGINE`, `drain` takes one engine out of placement. With `--wave`, it prints an HTTP 503 warning on stderr and drains every member as one whole-wave restart. `drain` prints `drain <engine> at <router>: <outcome>` for each target, adding the router's reason when the outcome is not `ok`. When `drain` fails before finding the primary router, it omits ` at <router>`.
 
 | Outcome | Exit status | Cause |
 | --- | --- | --- |
 | `ok` | 0 | The router accepted every request with HTTP 200 or 202. |
 | `refused` | 1 | The router returned another status for a request. The line shows its reason. |
-| `degraded` | 3 | With `--wait`, an engine was `deadline_exceeded` when the wait ended. |
-| `failed` | 4 | No router controls the fleet or a router did not respond. With `--wait`, an engine was neither `drained` nor `deadline_exceeded` when the wait ended. |
+| `degraded` | 3 | With `--wait`, an engine was `deadline_exceeded` (or `blocked` during `--wave`) when the wait ended. |
+| `failed` | 4 | No router controls the fleet or a router did not respond. With `--wait`, the engine was not `drained` (or `wave.ready_to_stop` was false) when the wait ended. |
 
 ## `narwhal fleet readmit`
 
 Return each named engine that is drained or blocked to placement with one request per engine.
 
 ```text
-narwhal fleet readmit [-h] [--format {text,json}] [--target {ssh,kubernetes}] [--fleet FILE]
+narwhal fleet readmit [-h] [--format {text,json}] [--target {ssh,kubernetes,local}] [--fleet FILE]
                       [--run RUN] [--router URL] [--namespace NAME] [--timeout SECONDS] ENGINE
                       [ENGINE ...]
 ```
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `ENGINE` | list of strings | | Engine ID. |
-| `--namespace` | string | the namespace of the fleet file or of the run directory | Kubernetes namespace of the fleet. Applies with `--target kubernetes`. |
+| `ENGINE` | list of strings | | One or more engine IDs. |
+| `--namespace` | string | namespace from the fleet file or run directory | Kubernetes namespace for `--target kubernetes`. |
 | `--timeout` | float | 600 | Seconds allowed for each router request and for the response of the fleet controller. |
 
 The target rules of `status` apply. `--timeout` is positive.
 
-`readmit` prints one line for each engine, as `readmit <engine> at <router>: <outcome>`. When a readmission check fails, the outcome is `refused` and the line lists the failed checks. After a request that the router does not accept, `readmit` sends no more and prints `not_sent` for each engine that remains. During a whole-wave restart, `readmit` sends the members of the wave in one request, and refuses without a request when the command does not list every member.
+`readmit` prints one line for each engine, as `readmit <engine> at <router>: <outcome>`. When a readmission check fails, the outcome is `refused` and the line lists the failed checks. After a request that the router does not accept, `readmit` sends no more and prints `not_sent` for each engine that remains. During a whole-wave restart, `readmit` sends all wave members in one request. It refuses before sending when the command omits any member.
 
 | Outcome | Exit status | Cause |
 | --- | --- | --- |
@@ -92,34 +93,180 @@ The target rules of `status` apply. `--timeout` is positive.
 | `refused` | 1 | The router returned another status for a request. The line shows its reason. |
 | `failed` | 4 | No router controls the fleet or a router did not respond. |
 
+## `narwhal fleet join`
+
+Validate a running engine and add it to the router's membership from the fleet file or an engine entry file.
+
+```text
+narwhal fleet join [-h] [--format {text,json}] [--entry FILE] [--target {ssh,kubernetes,local}]
+                   [--fleet FILE] [--run RUN] [--router URL] [--namespace NAME] [--timeout SECONDS]
+                   [ENGINE]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `ENGINE` | string | | Engine ID in the fleet file. |
+| `--entry` | path | | Path to an engine entry file in JSON or YAML. |
+| `--namespace` | string | namespace from the fleet file or run directory | Kubernetes namespace for `--target kubernetes`. |
+| `--timeout` | float | 600 | Seconds allowed for each router request and for the response of the fleet controller. |
+
+The target rules of `status` apply. Pass either `ENGINE` or `--entry FILE`, not both. With `--target ssh`, `join ENGINE` requires a run directory from `--run` or the default. `--entry FILE` reads one JSON or YAML engine entry, resolves `${VARIABLE}` URLs from the environment, and rejects unresolved variables. `--timeout` is positive.
+
+`join` sends `POST /narwhal/engines` and prints `join <engine> at <router>: <outcome>`. When the router refuses the request, the line includes the router's reason and any failed checks from `join.failures`.
+
+| Outcome | Exit status | Cause |
+| --- | --- | --- |
+| `ok` | 0 | The router accepted every request with HTTP 200 or 202. |
+| `refused` | 1 | The router returned another status for a request. The line shows its reason. |
+| `failed` | 4 | No router controls the fleet or a router did not respond. |
+
+## `narwhal fleet remove`
+
+Drain one engine and remove it from the router's membership.
+
+```text
+narwhal fleet remove [-h] [--format {text,json}] [--target {ssh,kubernetes,local}] [--fleet FILE]
+                     [--run RUN] [--router URL] [--namespace NAME] [--deadline SECONDS] [--wait]
+                     [--timeout SECONDS] ENGINE
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `ENGINE` | string | | Engine ID. |
+| `--namespace` | string | namespace from the fleet file or run directory | Kubernetes namespace for `--target kubernetes`. |
+| `--deadline` | float | 300 | Drain timeout in seconds, at most 86400. |
+| `--wait` | flag | | Wait until the engine leaves the membership or passes its drain deadline. |
+| `--timeout` | float | 600 | Seconds allowed for each router request, for the removal to finish with `--wait` and for the response of the fleet controller. |
+
+The target rules of `status` apply. `--deadline` is positive and at most 86400. `--timeout` is positive.
+
+`remove` sends `DELETE /narwhal/engines/<engine>` and prints `remove <engine> at <router>: <outcome>`. Without `--wait`, `remove` prints `ok (leaving)` when the router returns HTTP 202. Once the engine leaves, `remove` prints the step to stop its process and sidecar. When `remove` succeeds and the fleet file still lists the engine, it warns that `narwhal fleet reset` and the next deployment add it back.
+
+| Outcome | Exit status | Cause |
+| --- | --- | --- |
+| `ok` | 0 | The router accepted the removal (HTTP 200, or HTTP 202 without `--wait`), or the engine left during `--wait`. |
+| `refused` | 1 | The router refused the request with HTTP 404 or 409, or the engine entered `blocked` during `--wait`. |
+| `degraded` | 3 | With `--wait`, the engine reached `deadline_exceeded` before leaving. |
+| `failed` | 4 | No router controls the fleet or a router did not respond. The router returned HTTP 503, or `--timeout` expired during `--wait` before the engine left. |
+
+## `narwhal fleet restart`
+
+Drain and restart one engine, or restart one router with `--role`, and check readiness.
+
+```text
+narwhal fleet restart [-h] [--format {text,json}] [--role ROLE] [--allow-outage]
+                      [--target {ssh,kubernetes,local}] [--fleet FILE] [--run RUN] [--router URL]
+                      [--namespace NAME] [--deadline SECONDS] [--timeout SECONDS] [ENGINE]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `ENGINE` | string | | Engine ID. |
+| `--role` | `router` or `standby-router` | | `router` role: `router` or `standby-router`. |
+| `--allow-outage` | flag | | Allow restarting a single router without a standby. |
+| `--namespace` | string | namespace from the fleet file or run directory | Kubernetes namespace for `--target kubernetes`. |
+| `--deadline` | float | 300 | Drain timeout in seconds, at most 86400. |
+| `--timeout` | float | 600 | Seconds allowed for each router request, for the restart to finish and for the response of the fleet controller. |
+
+The target rules of `status` apply, except `restart` rejects `--target local`. Pass either `ENGINE` or `--role`, not both. With `--target ssh`, `restart` requires a fleet file and a run directory. `--deadline` applies to `ENGINE` only, is positive, and is at most 86400. `--allow-outage` applies with `--role` only, and `--timeout` is positive.
+
+With `ENGINE`, `restart` checks the restart policy and host KV transport before draining. It refuses under `whole_wave` or host CUDA IPC KV sharing without peer memory release, naming `narwhal fleet drain --wave`. Otherwise it runs `drain`, `stop`, `start`, and `readmit`.
+
+With `--role`, `restart` runs `stop`, `start`, and `verify` for `router` or `standby-router` (`router-0` or `router-1` on Kubernetes). It refuses when the peer in a pair is not ready, and requires `--allow-outage` for a single router. When a step fails, `restart` exits with status 4 and prints `Continue with: <command>`.
+
+| Outcome | Exit status | Cause |
+| --- | --- | --- |
+| `ok` | 0 | The engine returned to placement as `active`, or the primary router is ready and any standby shadows it. |
+| `refused` | 1 | A precheck or the primary router refused the request before draining an engine or stopping a router. |
+| `failed` | 4 | No router controls the fleet or a router did not respond. A restart step failed. `restart` prints `Continue with: <command>`. |
+
 ## `narwhal fleet reset`
 
 Readmit each drained or blocked engine and join each engine that is in the fleet file and missing from the membership.
 
 ```text
-narwhal fleet reset [-h] [--format {text,json}] [--target {ssh,kubernetes}] [--fleet FILE]
+narwhal fleet reset [-h] [--format {text,json}] [--target {ssh,kubernetes,local}] [--fleet FILE]
                     [--run RUN] [--router URL] [--namespace NAME] [--timeout SECONDS]
 ```
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--namespace` | string | the namespace of the fleet file or of the run directory | Kubernetes namespace of the fleet. Applies with `--target kubernetes`. |
+| `--namespace` | string | namespace from the fleet file or run directory | Kubernetes namespace for `--target kubernetes`. |
 | `--timeout` | float | 600 | Seconds allowed for each router request and for the response of the fleet controller. |
 
 The target rules of `status` apply. With `--target ssh`, `reset` needs a run directory, from `--run` or the default. `--timeout` is positive.
 
 ## `narwhal fleet watch`
 
-Display each engine's role and in-flight requests on an SSH fleet, hosts, from the state and metrics of its router.
+Display each engine's role and in-flight requests from the state and metrics of the primary router.
 
 ```text
-narwhal fleet watch [-h] [--format {text,json}] [--target {ssh,kubernetes}] [--fleet FILE]
-                    [--run RUN] [--router URL] [--interval SECONDS] [--once]
+narwhal fleet watch [-h] [--format {text,json}] [--target {ssh,kubernetes,local}] [--fleet FILE]
+                    [--run RUN] [--router URL] [--interval SECONDS] [--once] [--namespace NAME]
+                    [--timeout SECONDS]
 ```
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--interval` | float | `1.0` | Seconds between redraws. |
 | `--once` | flag | | Print one frame from two readings one interval apart and exit. |
+| `--namespace` | string | namespace from the fleet file or run directory | Kubernetes namespace for `--target kubernetes`. |
+| `--timeout` | float | 600 | Seconds allowed for each router request and for the response of the fleet controller. |
 
-`watch` rejects `--target kubernetes`. It needs `--fleet` or `--router`, and `--run` needs `--fleet`. `--interval` is positive.
+The target rules of `status` apply. `--interval` and `--timeout` are positive.
+
+## `narwhal fleet explain`
+
+Show the controller split scoring, demand evidence, active guards, and recent role flips from the router that holds the lease.
+
+```text
+narwhal fleet explain [-h] [--format {text,json}] [--target {ssh,kubernetes,local}] [--fleet FILE]
+                      [--run RUN] [--router URL] [--namespace NAME] [--timeout SECONDS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--namespace` | string | namespace from the fleet file or run directory | Kubernetes namespace for `--target kubernetes`. |
+| `--timeout` | float | 600 | Seconds allowed for each router request and for the response of the fleet controller. |
+
+With `--target ssh`, `explain` requires `--fleet` or `--router`, `--run` requires `--fleet`, and `explain` rejects `--namespace`. With `--target kubernetes`, `explain` requires `--fleet`, `--namespace`, or `--run` and rejects `--router`. When you pass both `--fleet` and `--namespace`, `--namespace` must match `metadata.namespace` in `--fleet`. With `--target local`, `explain` reads `--run` (default `runs/dev`) and rejects `--namespace` and `--router`. On Kubernetes, `explain` reads router state from the active router pod over `kubectl exec` and falls back to `kubectl port-forward`. `--timeout` is positive.
+
+## `narwhal fleet logs`
+
+Stream redacted, multiplexed logs from routers, engines, or all fleet roles.
+
+```text
+narwhal fleet logs [-h] [--format {text,json}] [--target {ssh,kubernetes,local}] [--fleet FILE]
+                   [--run RUN] [--router URL] [--namespace NAME] [--tail N] [--follow] TARGET
+                   [TARGET ...]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `TARGET` | list of strings | | Role, engine ID, routers, engines, or all. |
+| `--namespace` | string | | Kubernetes namespace for the fleet with `--target kubernetes`. |
+| `--tail` | integer | `50` | Number of trailing lines to show. |
+| `--follow` | flag | | Stream new log lines continuously. |
+
+With `--target ssh`, `logs` needs `--run` (resolved from `--fleet` when omitted) and rejects `--router` without `--run`. With `--target kubernetes`, it needs `--fleet`, `--namespace`, or `--run`. With `--target local`, it reads `--run` (default `runs/dev`). `--tail` is at least 1, and `--follow` rejects `--format json`. Narwhal redacts credentials from every emitted line.
+
+## `narwhal fleet ask`
+
+Send one prompt or repeated requests through a fleet router across targets.
+
+```text
+narwhal fleet ask [-h] [--format {text,json}] [--repeat N] [--concurrency N] [--max-tokens N]
+                  [--target {ssh,kubernetes,local}] [--fleet FILE] [--run RUN] [--router URL]
+                  [--namespace NAME] [--timeout SECONDS] [prompt]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `prompt` | string | | One prompt to send. |
+| `--repeat` | integer | | Number of requests to send using prompt or built-in prompts. |
+| `--concurrency` | integer | `1` | Requests in flight at once with `--repeat`. |
+| `--max-tokens` | integer | `128` | Maximum output tokens per request. |
+| `--namespace` | string | namespace from the fleet file or run directory | Kubernetes namespace for `--target kubernetes`. |
+| `--timeout` | float | 600 | Seconds allowed for each router request and for the response of the fleet controller. |
+
+With `--target ssh`, `ask` requires `--fleet` or `--router`, `--run` requires `--fleet`, and `ask` rejects `--namespace`. With `--target kubernetes`, `ask` requires `--fleet`, `--namespace`, or `--run` and rejects `--router`. When you pass both `--fleet` and `--namespace`, `--namespace` must match `metadata.namespace` in `--fleet`. With `--target local`, `ask` reads `--run` (default `runs/dev`) and rejects `--namespace` and `--router`. Needs a prompt or `--repeat`. `--repeat`, `--concurrency`, and `--max-tokens` are positive.

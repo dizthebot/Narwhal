@@ -1,10 +1,11 @@
-"""HTTP checks made on a host by `narwhal deploy run`, from the host image."""
+"""Host-side HTTP checks run inside the host image during `narwhal deploy run`."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import base64
+import contextlib
 import http.client
 import json
 import os
@@ -50,9 +51,11 @@ DESCRIPTIONS = {
     "readmit": "Request the readmission of restarted engines at a router and wait until the "
     "router serves the new process of each engine. Return readmission.json.",
     "fleet": "Run one narwhal fleet request at the routers and return result.json.",
+    "watch": "Stream compact router state and metrics samples as narwhal-watch lines.",
 }
 
 CAUSE = "narwhal-host: "
+WATCH = "narwhal-watch "
 ROUTES = (
     ("health.json", "/health"),
     ("ready.json", "/ready"),
@@ -67,16 +70,18 @@ READMIT_SECONDS = 30.0
 
 
 def _fail(message: str) -> int:
+    """Print a `narwhal-host:` error line to stderr and return exit code 1."""
     print(CAUSE + message, file=sys.stderr)
     return 1
 
 
 def _emit(name: str, content: bytes) -> None:
+    """Write `content` to stdout as a base64-encoded `narwhal-file` line."""
     print(f"narwhal-file {name} {base64.b64encode(content).decode()}")
 
 
 def trusting(ca: str) -> ssl.SSLContext:
-    """TLS context that trusts the system's authorities and the certificates of a PEM file."""
+    """Build a TLS context that trusts system root CAs and certificates in `ca`."""
     context = ssl.create_default_context()
     context.load_verify_locations(cafile=ca)
     context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
@@ -90,6 +95,7 @@ def _request(
     token: str | None = None,
     context: ssl.SSLContext | None = None,
 ) -> tuple[int, bytes]:
+    """Send an HTTP request and return its `(status_code, body)` pair."""
     sent = {"content-type": "application/json", **(headers(token) if token else {})}
     request = urllib.request.Request(url, data=data, headers=sent)
     try:
@@ -100,7 +106,7 @@ def _request(
 
 
 class _Redirected(http.client.HTTPSConnection):
-    """HTTPS connection to another address than the URL's, verified against the URL's host."""
+    """HTTPS connection to an override address that checks TLS against the URL hostname."""
 
     def __init__(self, url: str, address: str, context: ssl.SSLContext) -> None:
         parts = urlsplit(url)
@@ -110,12 +116,13 @@ class _Redirected(http.client.HTTPSConnection):
         self.tls = context
 
     def connect(self) -> None:
-        """Open the TCP connection to the address and verify the URL's host on it."""
+        """Open a TCP socket to the override address and check TLS for the URL hostname."""
         raw = socket.create_connection(self.address, self.timeout)
         self.sock = self.tls.wrap_socket(raw, server_hostname=self.host)
 
 
 def _redirected_status(url: str, address: str, context: ssl.SSLContext) -> int:
+    """Send a GET request to `url` via override `address` and return the HTTP status."""
     connection = _Redirected(url, address, context)
     try:
         connection.request("GET", urlsplit(url).path or "/")
@@ -125,7 +132,7 @@ def _redirected_status(url: str, address: str, context: ssl.SSLContext) -> int:
 
 
 def wait(url: str, seconds: float, ca: str | None = None, connect: str | None = None) -> int:
-    """Wait for HTTP 200 on a route, with optional PEM TLS and host override."""
+    """Poll `url` until it returns HTTP 200, with optional CA bundle and connect override."""
     context = trusting(ca) if ca else None
     deadline = time.monotonic() + seconds
     problem = ""
@@ -144,7 +151,7 @@ def wait(url: str, seconds: float, ca: str | None = None, connect: str | None = 
 
 
 def status(url: str) -> int:
-    """Print the HTTP status of a route."""
+    """Print the HTTP status code from `url`, or `0` on transport failure."""
     print(_answer(url))
     return 0
 
@@ -153,7 +160,7 @@ READY = "/ready"
 
 
 def witness(base: str) -> int:
-    """Print the lease held by narwhal-witness."""
+    """Fetch `/lease` from `narwhal-witness`, check its HMAC signature, and print the lease JSON."""
     token = read_token()
     sent = signed_headers(token, "GET", "/lease", b"")
     request = urllib.request.Request(base + "/lease", headers=sent)
@@ -188,6 +195,7 @@ def witness(base: str) -> int:
 
 
 def _answer(url: str) -> int:
+    """Fetch `url` and return its HTTP status code, or `0` on transport error."""
     try:
         return _request(url, timeout=5)[0]
     except OSError:
@@ -195,7 +203,7 @@ def _answer(url: str) -> int:
 
 
 def _controls(base: str) -> tuple[bool, str]:
-    """Whether a router reports controls_fleet in /ready, with the status it returned."""
+    """Probe `/ready` on `base` and return `(controls_fleet, status_label)`."""
     try:
         code, content = _request(base + READY, timeout=5)
     except OSError:
@@ -208,7 +216,7 @@ def _controls(base: str) -> tuple[bool, str]:
 
 
 def controls(base: str) -> int:
-    """Print whether the router at a base URL controls the fleet."""
+    """Print `true` when the router at `base` controls the fleet, and `false` otherwise."""
     print("true" if _controls(base)[0] else "false")
     return 0
 
@@ -237,6 +245,7 @@ def control(seconds: float, bases: list[str]) -> int:
 
 
 def _metrics(base: str, token: str) -> list[Sample]:
+    """Scrape and parse Prometheus metric samples from `/metrics` on `base`."""
     code, content = _request(base + "/metrics", token=token)
     if code != 200:
         raise OSError(f"GET /metrics answered HTTP {code}")
@@ -244,7 +253,7 @@ def _metrics(base: str, token: str) -> list[Sample]:
 
 
 def overhead_terms(before: list[Sample], after: list[Sample]) -> dict[str, float]:
-    """Router overhead per first token between two metric scrapes, with its counter deltas."""
+    """Compute per-request router overhead and counter deltas between two `/metrics` scrapes."""
 
     def delta(name: str, **labels: str) -> float:
         return sum(families.values(after, name, labels)) - sum(
@@ -272,7 +281,7 @@ def overhead_terms(before: list[Sample], after: list[Sample]) -> dict[str, float
 
 
 class CounterReset(ValueError):
-    """Error for router counters that went back during a measurement window."""
+    """Exception raised when router metric counters decrease during a measurement window."""
 
     pass
 
@@ -290,7 +299,7 @@ def overhead(
     rounds: int,
     warmup: int,
 ) -> int:
-    """Measure the time added by the router before the first token and emit overhead.json."""
+    """Measure median router latency overhead before the first token and emit `overhead.json`."""
     body = completion.encode()
     token = read_token()
 
@@ -372,7 +381,7 @@ def overhead(
 
 
 def responses(base: str, completion: str | None, *, serving: bool = False) -> int:
-    """Emit the health, readiness, state, metrics and lifecycle answers of a router."""
+    """Fetch router health, readiness, state, metrics, and lifecycle routes and emit files."""
     routes: list[tuple[str, str, bytes | None]] = [
         (n, p, None) for n, p in ROUTES if not serving or p in SERVING
     ]
@@ -389,7 +398,7 @@ def responses(base: str, completion: str | None, *, serving: bool = False) -> in
 
 
 def readmit(base: str, engines: list[str], seconds: float) -> int:
-    """Wait until the router serves the new process of each restarted engine."""
+    """Readmit restarted engines at `base` and wait until each new process enters placement."""
     from narwhal.fleet import actions
     from narwhal.fleet.routers import RouterClient
 
@@ -486,7 +495,7 @@ def readmit(base: str, engines: list[str], seconds: float) -> int:
 
 
 def fleet(request: dict[str, Any], bases: list[str]) -> int:
-    """Run one `narwhal fleet` request at the routers and emit its result."""
+    """Run one `narwhal fleet` action against `bases` and emit `result.json`."""
     from narwhal.fleet import actions
     from narwhal.fleet.routers import RouterClient
 
@@ -501,7 +510,11 @@ def fleet(request: dict[str, Any], bases: list[str]) -> int:
                 client,
                 engines=[str(iid) for iid in request.get("engines") or []],
                 fleet_engines=request.get("fleet_engines"),
+                entry=request.get("entry"),
+                wave=bool(request.get("wave", False)),
+                restart=bool(request.get("restart", False)),
                 deadline_s=request.get("deadline_s"),
+                wait=bool(request.get("wait", False)),
                 timeout_s=timeout,
                 env=os.environ,
             )
@@ -510,8 +523,287 @@ def fleet(request: dict[str, Any], bases: list[str]) -> int:
     return 0
 
 
+_DECISION_KEYS = (
+    "result",
+    "prefill",
+    "decode",
+    "current_prefill",
+    "current_decode",
+    "reason",
+    "by",
+    "projected_ttft_s",
+    "candidate_projected_ttft_s",
+    "current_decode_ratio",
+    "candidate_decode_ratio",
+    "evidence_arrivals",
+    "evidence_span_s",
+    "decode_capacity_safe",
+    "role_floors_safe",
+    "source_pressure_safe",
+    "evidence_blocked_gate",
+)
+
+
+def _compact_watch_state(state: dict[str, Any]) -> dict[str, Any]:
+    """Extract the `/narwhal/state` subset consumed by `narwhal fleet watch`."""
+    from narwhal.dev.watch import RECENT_SWITCHES
+
+    pools_raw = state.get("pools")
+    pools = (
+        {
+            str(role): [str(iid) for iid in members]
+            for role, members in pools_raw.items()
+            if isinstance(members, list)
+        }
+        if isinstance(pools_raw, dict)
+        else {}
+    )
+    resident_raw = state.get("resident")
+    resident = (
+        {
+            str(iid): {
+                str(phase): int(count)
+                for phase, count in counts.items()
+                if not isinstance(count, bool) and isinstance(count, int | float)
+            }
+            for iid, counts in resident_raw.items()
+            if isinstance(counts, dict)
+        }
+        if isinstance(resident_raw, dict)
+        else {}
+    )
+    load_raw = state.get("load")
+    load = (
+        {
+            str(k): float(v)
+            for k, v in load_raw.items()
+            if not isinstance(v, bool) and isinstance(v, int | float)
+        }
+        if isinstance(load_raw, dict)
+        else {}
+    )
+    residency_raw = state.get("residency")
+    residency: dict[str, int] = {}
+    if isinstance(residency_raw, dict):
+        for iid, item in residency_raw.items():
+            if isinstance(item, int) and not isinstance(item, bool):
+                residency[str(iid)] = item
+            elif isinstance(item, dict):
+                blocks = item.get("resident_blocks")
+                count = sum(blocks.values()) if isinstance(blocks, dict) else len(item)
+                residency[str(iid)] = count
+            elif isinstance(item, list | tuple | set):
+                residency[str(iid)] = len(item)
+    flips_raw = state.get("flips")
+    flips = (
+        [
+            {"iid": item.get("iid"), "to": item.get("to")}
+            for item in flips_raw[-RECENT_SWITCHES:]
+            if isinstance(item, dict)
+        ]
+        if isinstance(flips_raw, list)
+        else []
+    )
+    control_raw = state.get("control")
+    control: dict[str, Any] = {}
+    if isinstance(control_raw, dict):
+        if isinstance(control_raw.get("advisory"), bool):
+            control["advisory"] = control_raw["advisory"]
+        for map_key in ("flips", "decisions", "flip_inflight"):
+            if isinstance(control_raw.get(map_key), dict):
+                control[map_key] = {
+                    str(k): int(v)
+                    for k, v in control_raw[map_key].items()
+                    if not isinstance(v, bool) and isinstance(v, int | float)
+                }
+        refused = control_raw.get("flips_refused")
+        if not isinstance(refused, bool) and isinstance(refused, int | float):
+            control["flips_refused"] = int(refused)
+        decision = control_raw.get("last_decision")
+        if isinstance(decision, dict):
+            control["last_decision"] = {
+                key: decision[key] for key in _DECISION_KEYS if key in decision
+            }
+    compact: dict[str, Any] = {
+        "pools": pools,
+        "resident": resident,
+        "ejected": [str(iid) for iid in (state.get("ejected") or [])],
+        "draining": [str(iid) for iid in (state.get("draining") or [])],
+        "quarantined": [str(iid) for iid in (state.get("quarantined") or [])],
+        "flips": flips,
+        "control": control,
+    }
+    if load:
+        compact["load"] = load
+    if residency:
+        compact["residency"] = residency
+    ha_raw = state.get("ha")
+    if isinstance(ha_raw, dict):
+        compact["ha"] = {
+            key: ha_raw.get(key) for key in ("role", "epoch", "holder", "blocked") if key in ha_raw
+        }
+    for int_key in ("served", "slo_met", "min_prefill", "min_decode"):
+        val = state.get(int_key)
+        if not isinstance(val, bool) and isinstance(val, int | float):
+            compact[int_key] = int(val)
+    if isinstance(state.get("demand_evidence"), dict):
+        compact["demand_evidence"] = dict(state["demand_evidence"])
+    return compact
+
+
+def _compact_watch_metrics(metrics: str) -> str:
+    """Filter Prometheus exposition text to TTFT and TPOT buckets and watch counters."""
+    from narwhal.dev.watch import COUNTERS
+
+    wanted = {"narwhal_ttft_seconds_bucket", "narwhal_tpot_seconds_bucket", *COUNTERS}
+    kept: list[str] = []
+    for raw in metrics.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        name = line.split("{", 1)[0].split(None, 1)[0]
+        if name in wanted:
+            kept.append(line)
+    return "\n".join(kept) + ("\n" if kept else "")
+
+
+def _discover_watch_router(bases: list[str]) -> tuple[str | None, str]:
+    """Find the single router reporting `controls_fleet` in `/ready` across `bases`."""
+    answers: dict[str, tuple[bool, str]] = {}
+    for base in bases:
+        try:
+            code, content = _request(base + READY, timeout=5)
+        except OSError:
+            answers[base] = (False, "nothing")
+            continue
+        controls_now = False
+        detail = f"HTTP {code}"
+        try:
+            doc = json.loads(content)
+            if isinstance(doc, dict):
+                controls_now = doc.get("controls_fleet") is True
+                if doc.get("reason"):
+                    detail = f"HTTP {code} ({doc['reason']})"
+        except ValueError:
+            pass
+        answers[base] = (controls_now, detail)
+    serving = [base for base, (controlling, _) in answers.items() if controlling]
+    if len(serving) == 1:
+        return serving[0], ""
+    if len(serving) > 1:
+        return None, f"{' and '.join(serving)} all report controls_fleet in {READY}"
+    return None, ", ".join(f"{base} answered {detail}" for base, (_, detail) in answers.items())
+
+
+def _read_watch_router(base: str, token: str) -> tuple[dict[str, Any] | None, str, int]:
+    """Fetch compact state and filtered metrics from `base`, or return error details."""
+    try:
+        state_code, state_bytes = _request(base + "/narwhal/state", timeout=5, token=token)
+    except OSError as exc:
+        return None, str(exc), 0
+    if state_code != 200:
+        detail = f"/narwhal/state returned HTTP {state_code}"
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(state_bytes)
+            if isinstance(parsed, dict) and parsed.get("reason"):
+                detail = str(parsed["reason"])
+        return None, detail, state_code
+    try:
+        raw_state = json.loads(state_bytes)
+    except ValueError:
+        return None, f"router {base} did not return a JSON object from /narwhal/state", 502
+    if not isinstance(raw_state, dict):
+        return None, f"router {base} did not return a JSON object from /narwhal/state", 502
+    try:
+        metrics_code, metrics_bytes = _request(base + "/metrics", timeout=5, token=token)
+    except OSError as exc:
+        return None, str(exc), 0
+    if metrics_code != 200:
+        return None, f"/metrics returned HTTP {metrics_code}", metrics_code
+    return (
+        _compact_watch_state(raw_state),
+        _compact_watch_metrics(metrics_bytes.decode(errors="replace")),
+        200,
+    )
+
+
+def watch(
+    bases: list[str],
+    *,
+    interval: float,
+    duration: float,
+    samples: int | None = None,
+    start_seq: int = 1,
+) -> int:
+    """Stream compact watch samples from the primary router as `narwhal-watch` lines."""
+    token = read_token()
+    deadline = time.monotonic() + max(0.0, duration)
+    current: str | None = None
+    seq = max(1, start_seq)
+    emitted = 0
+    while True:
+        started = time.monotonic()
+        at = round(time.time(), 6)
+        detail = ""
+        if current is None:
+            current, detail = _discover_watch_router(bases)
+        if current is None:
+            payload: dict[str, Any] = {
+                "seq": seq,
+                "at": at,
+                "error": f"no router controls the fleet: {detail}",
+            }
+        else:
+            state, text, code = _read_watch_router(current, token)
+            if state is None and code in (0, 503):
+                rediscovered, detail = _discover_watch_router(bases)
+                if rediscovered is not None and rediscovered != current:
+                    current = rediscovered
+                    state, text, code = _read_watch_router(current, token)
+                elif rediscovered is None:
+                    current = None
+            if state is not None and current is not None:
+                payload = {
+                    "seq": seq,
+                    "at": at,
+                    "router": current,
+                    "state": state,
+                    "metrics": text,
+                }
+            elif current is None or code == 503:
+                why = detail or text
+                current = None
+                payload = {
+                    "seq": seq,
+                    "at": at,
+                    "error": f"no router controls the fleet: {why}",
+                }
+            else:
+                failed_router = current
+                current = None
+                payload = {
+                    "seq": seq,
+                    "at": at,
+                    "router": failed_router,
+                    "error": f"router {failed_router}: {text}",
+                }
+        print(
+            WATCH + json.dumps(payload, sort_keys=True, separators=(",", ":")),
+            flush=True,
+        )
+        emitted += 1
+        seq += 1
+        if samples is not None and emitted >= samples:
+            return 0
+        now = time.monotonic()
+        if now >= deadline:
+            return 0
+        sleep_s = min(max(0.0, interval - (now - started)), max(0.0, deadline - now))
+        time.sleep(sleep_s)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    """Argument parser of the host HTTP checks."""
+    """Build the argument parser for the host HTTP check CLI."""
     parser = argparse.ArgumentParser(description=DESCRIPTION)
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -522,16 +814,19 @@ def build_parser() -> argparse.ArgumentParser:
     waiting.add_argument("url", help="URL to request")
     waiting.add_argument("seconds", type=float, help="seconds to wait")
     waiting.add_argument(
-        "--ca", help="PEM file of certificates to trust for an https URL, beside the system's"
+        "--ca",
+        help="PEM CA bundle trusted alongside system root certificates for HTTPS URLs",
     )
     waiting.add_argument(
-        "--connect", help="HOST:PORT to connect to for an https URL, verified against its host"
+        "--connect",
+        help="override HOST:PORT for an HTTPS connection, with TLS checked against the URL "
+        "hostname",
     )
     kept = add("responses")
-    kept.add_argument("base", help="base URL of the router")
+    kept.add_argument("base", help="router base URL")
     kept.add_argument(
         "--completion",
-        help="JSON body of one completion request to send and return as completion.json",
+        help="JSON completion request body sent once and emitted as completion.json",
     )
     kept.add_argument(
         "--serving", action="store_true", help="return only the /health and /ready responses"
@@ -539,46 +834,54 @@ def build_parser() -> argparse.ArgumentParser:
     answered = add("status")
     answered.add_argument("url", help="URL to request")
     controlled = add("controls")
-    controlled.add_argument("base", help="base URL of the router")
+    controlled.add_argument("base", help="router base URL")
     controlling = add("control")
     controlling.add_argument("seconds", type=float, help="seconds to wait")
-    controlling.add_argument("bases", nargs="+", metavar="BASE", help="base URL of each router")
+    controlling.add_argument("bases", nargs="+", metavar="BASE", help="base URL for each router")
     measured = add("overhead")
-    measured.add_argument("base", help="base URL of the router")
+    measured.add_argument("base", help="router base URL")
     measured.add_argument(
-        "--completion", required=True, help="JSON body of the completion request to send"
+        "--completion", required=True, help="JSON completion request body sent in each round"
     )
-    measured.add_argument("--requests", type=int, required=True, help="requests in each round")
+    measured.add_argument("--requests", type=int, required=True, help="requests per round")
     measured.add_argument(
-        "--concurrency", type=int, required=True, help="requests in flight at once"
+        "--concurrency", type=int, required=True, help="concurrent requests in flight"
     )
     measured.add_argument(
-        "--limit", type=float, required=True, help="limit of the median overhead, in seconds"
+        "--limit", type=float, required=True, help="maximum median router overhead in seconds"
     )
-    measured.add_argument("--rounds", type=int, required=True, help="number of measured rounds")
+    measured.add_argument("--rounds", type=int, required=True, help="number of measurement rounds")
     measured.add_argument(
-        "--warmup", type=int, required=True, help="requests to send before the first round"
+        "--warmup", type=int, required=True, help="warmup requests sent before the first round"
     )
     witnessed = add("witness")
-    witnessed.add_argument("base", help="base URL of the witness")
+    witnessed.add_argument("base", help="witness base URL")
     readmitted = add("readmit")
-    readmitted.add_argument("base", help="base URL of the router that controls the fleet")
+    readmitted.add_argument("base", help="base URL for the controlling router")
     readmitted.add_argument("seconds", type=float, help="seconds to wait")
     readmitted.add_argument(
         "engines",
         nargs="*",
         metavar="IID[=START]",
-        help="ID of a restarted engine, with the process start that the engine had before its "
-        "restart when one is known",
+        help="restarted engine ID, optionally paired with its prior process-start timestamp as "
+        "IID=START",
     )
     requested = add("fleet")
-    requested.add_argument("--request", required=True, help="fleet request, as JSON")
-    requested.add_argument("bases", nargs="+", metavar="BASE", help="base URL of each router")
+    requested.add_argument("--request", required=True, help="fleet action payload in JSON")
+    requested.add_argument("bases", nargs="+", metavar="BASE", help="base URL for each router")
+    watched = add("watch")
+    watched.add_argument("--interval", type=float, default=1.0, help="seconds between readings")
+    watched.add_argument("--duration", type=float, default=60.0, help="seconds to stream readings")
+    watched.add_argument(
+        "--samples", type=int, default=None, help="maximum number of readings to emit"
+    )
+    watched.add_argument("--start-seq", type=int, default=1, help="initial sequence number")
+    watched.add_argument("bases", nargs="+", metavar="BASE", help="base URL for each router")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the host HTTP check named on the command line."""
+    """Parse CLI arguments and run the selected host HTTP check."""
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
@@ -606,6 +909,14 @@ def main(argv: list[str] | None = None) -> int:
             return responses(args.base.rstrip("/"), args.completion, serving=args.serving)
         if args.command == "fleet":
             return fleet(json.loads(args.request), [base.rstrip("/") for base in args.bases])
+        if args.command == "watch":
+            return watch(
+                [base.rstrip("/") for base in args.bases],
+                interval=args.interval,
+                duration=args.duration,
+                samples=args.samples,
+                start_seq=args.start_seq,
+            )
         return readmit(args.base.rstrip("/"), args.engines, args.seconds)
     except (OSError, ValueError) as error:
         return _fail(str(error))

@@ -1,4 +1,4 @@
-"""Reuse of stage evidence from an earlier run."""
+"""Verification and copying of reusable stage evidence from a prior run."""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ def _fields(ours: Any, theirs: Any) -> str:
 
 
 class Reuse:
-    """Reuses source-run evidence across stages of the current run."""
+    """Verifier and copier for reusable stage evidence from a source run."""
 
     def __init__(self, run: Run) -> None:
         self.run = run
@@ -48,7 +48,7 @@ class Reuse:
     def reuse_check(
         self, spec: Stage, instance: str
     ) -> tuple[ReuseCheck | None, tuple[Mapping[str, Any], tuple[reuse.Evidence, ...]] | None]:
-        """Reuse check of a stage instance against the source run, with the reusable evidence."""
+        """Check whether `(spec, instance)` can reuse evidence from the source run."""
         source = self.run.source
         if source is None or not spec.reusable:
             return None, None
@@ -79,7 +79,7 @@ class Reuse:
                 raise
             facts = {fact.name: fact for fact, _ in self.run.graph.reruns_of(spec.name)}
             current = {
-                name: self.run.keyed_digest(self.run.inputs[name].digest)
+                name: self.run.keyed_digest(self.run.inputs[name].digest_for(spec.scope, instance))
                 for name, fact in facts.items()
                 if fact.kind == INPUT
             }
@@ -98,7 +98,10 @@ class Reuse:
             else:
                 fact = self.run.graph.facts[fact_key.partition("[")[0]]
                 theirs = (
-                    run_record.keyed(source.salt, self.run.inputs[fact.name].digest)
+                    run_record.keyed(
+                        source.salt,
+                        self.run.inputs[fact.name].digest_for(spec.scope, instance),
+                    )
                     if fact.kind == INPUT
                     else current[fact_key]
                 )
@@ -175,7 +178,7 @@ class Reuse:
         check: ReuseCheck,
         evidence: tuple[Mapping[str, Any], tuple[reuse.Evidence, ...]],
     ) -> None:
-        """Copy the evidence of the source run into a new attempt and record it as passed."""
+        """Copy verified source-run evidence into a new attempt directory and mark it passed."""
         name = key(spec.name, instance)
         source, files = evidence
         entry = self.run.records.entry(spec, instance, previous, reasons)

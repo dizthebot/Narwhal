@@ -1,9 +1,10 @@
-"""Kubernetes router stages: preflight, start, fleet requests, and probes."""
+"""Kubernetes stages for router preflight, rollout, fleet requests, and fabric probes."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import shlex
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
@@ -65,13 +66,13 @@ _COMPLETION_PROMPT = "Return one sentence about narwhals."
 
 
 class Routers:
-    """Stages and checks that involve the router pair."""
+    """Stage handlers and health probes for the Kubernetes router pair and HAProxy."""
 
     def __init__(self, deployment: KubernetesDeployment) -> None:
         self.deployment = deployment
 
     def preflight(self, context: StageContext) -> None:
-        """Run narwhal-check on the fleet file in a Job."""
+        """Run `narwhal-check` against the generated fleet configuration in a gate Job."""
         work = self.deployment.state_dir(context)
         self.deployment.gates.narwhal_gate(
             context,
@@ -97,6 +98,7 @@ class Routers:
     def _routers(
         self, cluster: Cluster, pods: Mapping[str, Mapping[str, Any] | None] | None = None
     ) -> dict[str, dict] | None:
+        """Collect container identities for both ready router pods, or return None."""
         found = {}
         for name in ROUTERS:
             pod = cluster.get(POD, name) if pods is None else pods[name]
@@ -111,7 +113,7 @@ class Routers:
         return found
 
     def _rolled_routers(self, cluster: Cluster) -> tuple[dict[str, dict] | None, str]:
-        """Identities of the rolled-out router pair, or None with the reason to wait."""
+        """Verify router, HAProxy, and Lease readiness and return `(identities, wait_reason)`."""
         pods = {name: cluster.get(POD, name) for name in ROUTERS}
         statefulset = cluster.get(STATEFUL_SET, kubernetes_objects.ROUTER_SET)
         if why := rollout.statefulset_rolled(statefulset, pods):
@@ -128,7 +130,7 @@ class Routers:
         return routers, ""
 
     def router_objects(self, fleet_file: str, files: Mapping[str, bytes]) -> list[dict[str, Any]]:
-        """Objects of the router pair and HAProxy for a fleet file and its companion files."""
+        """Build Kubernetes manifests for the router pair, HAProxy, and file ConfigMaps."""
         fleet = self.deployment.fleet()
         settings = kubernetes_objects.Routers.of(
             _object(self.deployment.env, ROUTERS_ENV), fleet_file, files
@@ -136,7 +138,7 @@ class Routers:
         return [*kubernetes_objects.routers(fleet, settings), *kubernetes_objects.haproxy(fleet)]
 
     def router_start(self, context: StageContext) -> Outcome:
-        """Apply the router pair and HAProxy, wait for the rollout and check the responses."""
+        """Apply router and HAProxy manifests, wait for rollout, and verify router responses."""
         cluster = self.deployment.cluster(context)
         fleet_path = self.deployment.measurement.limits_file(context)
         limits = context.outputs("fleet-limits")
@@ -206,7 +208,7 @@ class Routers:
         )
 
     def _prune_router_files(self, cluster: Cluster, objects: Sequence[Mapping[str, Any]]) -> None:
-        """Delete the ConfigMaps of router files that are no longer desired or mounted."""
+        """Delete obsolete router ConfigMaps that no live router pod mounts."""
         prefix = f"{kubernetes_objects.ROUTER_FLEET_MAP}-"
         component = {kubernetes_objects.COMPONENT_LABEL: kubernetes_objects.ROUTER}
         desired = [
@@ -230,7 +232,7 @@ class Routers:
         previous: Mapping[str, Any],
         state: Mapping[str, Any],
     ) -> Outcome | None:
-        """Readmit the restarted engines to an unchanged router pair, or return None."""
+        """Readmit restarted engines to an unchanged router pair, or return None."""
         earlier = self.deployment.directory / previous["directory"] / "router.json"
         recorded = previous["products"].get("router_identity")
         if not earlier.is_file() or recorded is None:
@@ -255,7 +257,7 @@ class Routers:
         )
 
     def publish_deployment_status(self, fleet_name: str) -> dict[str, Any] | None:
-        """Write the deployment status to the run directory and its ConfigMap and return it."""
+        """Write the deployment status locally and to its ConfigMap, and return the snapshot."""
         if not (self.deployment.directory / run_record.RECORD).is_file():
             return None
         record = run_record.read(self.deployment.directory)
@@ -287,7 +289,7 @@ class Routers:
         return status
 
     def publish_sidecar_targets(self) -> list[str] | None:
-        """Write the sidecar addresses to their ConfigMap and return them."""
+        """Apply the sidecar target ConfigMap for all engines and return the target addresses."""
         urls = [self.deployment.attestation_url(role) for role in self.deployment.engines()]
         if not urls or not all(urls):
             return None
@@ -300,7 +302,7 @@ class Routers:
         return addresses
 
     def router_urls(self) -> list[str]:
-        """URL of each router pod."""
+        """Build the in-cluster HTTP base URLs for the router pods."""
         fleet = self.deployment.fleet()
         domain = f"{kubernetes_objects.ROUTER_SERVICE}.{self.deployment.env[NAMESPACE]}.svc"
         return [
@@ -309,7 +311,7 @@ class Routers:
         ]
 
     def _host_http(self, context: StageContext, into: str, action: str, *args: str) -> None:
-        """Run a host_http action against the routers in a Job and write the files it returns."""
+        """Execute a `host_http` router probe in a gate Job and write its output files."""
         tool = "python -m narwhal.deployment.host_http"
         script = (
             f"base=$({tool} control {CONTROL_SECONDS} {shlex.join(self.router_urls())}) || exit 1\n"
@@ -322,20 +324,60 @@ class Routers:
         remote.write(context.directory / into, remote.files(result.output))
 
     def fleet_request(
-        self, nonce: str, verb: str, engines: Sequence[str], deadline_s: float | None
+        self,
+        nonce: str,
+        verb: str,
+        engines: Sequence[str],
+        deadline_s: float | None,
+        entry: Mapping[str, Any] | None = None,
+        *,
+        wave: bool = False,
+        wait: bool = False,
+        timeout_s: float | None = None,
+        restart: bool = False,
     ) -> dict[str, Any]:
-        """Send a fleet request to the routers in a Job and return the result document."""
+        """Execute a fleet request against the routers in a gate Job and return the result."""
+        from ....fleet import actions as fleet_actions
+        from .. import fleet as kubernetes_fleet
+
         self.deployment.recorded("router-start")
+        if wait:
+            if timeout_s is not None:
+                wait_timeout = float(timeout_s)
+            elif restart and deadline_s is not None:
+                wait_timeout = float(max(FLEET_REQUEST_SECONDS, math.ceil(deadline_s) + 60))
+            elif deadline_s is not None:
+                wait_timeout = max(
+                    kubernetes_fleet.DEFAULT_WAIT_TIMEOUT_SECONDS,
+                    float(deadline_s) + 120.0,
+                )
+            else:
+                wait_timeout = kubernetes_fleet.DEFAULT_WAIT_TIMEOUT_SECONDS
+        else:
+            wait_timeout = float(FLEET_REQUEST_SECONDS)
         request: dict[str, Any] = {
             "verb": verb,
             "engines": list(engines),
             "deadline_s": deadline_s,
-            "timeout_s": FLEET_REQUEST_SECONDS,
+            "timeout_s": wait_timeout,
         }
-        if verb in ("status", "reset"):
-            request["fleet_engines"] = placement.read_json(
+        if wave:
+            request["wave"] = True
+        if wait:
+            request["wait"] = True
+        if restart:
+            request["restart"] = True
+        if entry is not None:
+            request["entry"] = dict(entry)
+        if verb in ("status", "remove", "reset") or (verb == "join" and entry is None):
+            fleet_engines = placement.read_json(
                 self.deployment.recorded("fleet-limits") / "fleet.json"
             )["engines"]
+            if verb == "join":
+                request["entry"] = fleet_actions.configured_entry(engines[0], fleet_engines, {})
+                request["engines"] = []
+            else:
+                request["fleet_engines"] = fleet_engines
         tool = "python -m narwhal.deployment.host_http"
         urls = shlex.join(self.router_urls())
         script = (
@@ -343,8 +385,10 @@ class Routers:
         )
         script += f"exec {tool} fleet --request {shlex.quote(json.dumps(request))} {urls}\n"
         context = cast(StageContext, FleetContext(self.deployment.directory, instance=nonce))
+        gate_seconds = max(jobs.JOB_SECONDS["router-check"], math.ceil(wait_timeout) + 60)
         result = self.deployment.gates.gate(
-            context, jobs.Gate("router-check", verb, ["sh", "-c", script], plain=True)
+            context,
+            jobs.Gate("router-check", verb, ["sh", "-c", script], plain=True, seconds=gate_seconds),
         )
         found = remote.files(result.output).get("result.json")
         if found is None:
@@ -360,6 +404,7 @@ class Routers:
         return document
 
     def _router_responses(self, context: StageContext, *, completion: bool) -> None:
+        """Verify router HTTP responses and an optional test completion in a gate Job."""
         fleet = placement.read_json(context.outputs("fleet-limits") / "fleet.json")
         body = json.dumps({"model": fleet["model"], "prompt": _COMPLETION_PROMPT, "max_tokens": 32})
         self._host_http(
@@ -370,11 +415,11 @@ class Routers:
         )
 
     def routers_running(self, instance: str, recorded: Any) -> Any:
-        """Recorded router identities while the same router containers run, or None."""
+        """Return `recorded` while both router containers remain ready and unchanged, or None."""
         return recorded if self._routers(self.deployment.cluster()) == recorded else None
 
     def link_now(self, instance: str, recorded: Any) -> Any:
-        """Live fingerprints of a fabric edge, or the recorded ones while it cannot be observed."""
+        """Observe live fabric edge fingerprints, or wrap `recorded` when unobservable."""
         if self.deployment.dry:
             return Unobserved(recorded)
         plan = self.deployment.measurement.fabric_plan()

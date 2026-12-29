@@ -5,121 +5,149 @@ type: concept
 
 # Kubernetes controller
 
-When a NarwhalFleet changes, the controller runs a reconcile pass, executes due stage checks as gate Jobs, and writes progress and outcomes to `status`. See [Deploying to Kubernetes](../deploy/kubernetes.md) for deployment steps and [NarwhalFleet status](../reference/configuration/status.md) for status fields.
+When a NarwhalFleet resource changes, the controller runs a reconcile pass, executes stage checks as gate Jobs, and writes progress to `status`. For deployment steps, see [Deploying to Kubernetes](../deploy/kubernetes.md). For status fields, see [NarwhalFleet status](../reference/configuration/status.md).
 
-The chart deploys the controller as a single-replica pod (`replicas: 1`, `Recreate` strategy). It reconciles the NarwhalFleet in its namespace by running the Kubernetes [stage graph](deployment-stages.md), the same engine behind `narwhal deploy run`. Run directories live on the persistent state volume, and status updates report progress back to the resource.
+The Helm chart runs a single controller pod (`replicas: 1`, `Recreate` strategy) backed by a persistent state volume. The controller reconciles the NarwhalFleet in its namespace through the Kubernetes [stage graph](deployment-stages.md), using run directories persisted on the state volume across pod restarts.
 
 ## One update through the controller
 
-Editing `spec` on a deployed fleet triggers five steps:
+Editing `spec` on a deployed NarwhalFleet runs five steps in order:
 
-1. **Event.** The edit increments `metadata.generation`, and the informer queues a reconcile pass.
-2. **Pass.** The reconcile loop runs deploy checks and the stage graph (see [Reconcile passes](#reconcile-passes)).
-3. **Stages.** The stage graph compares edited inputs against the run record on the state volume. Unchanged stages keep their results, and changed stages rerun.
-4. **Gate Job.** Each running stage spawns a Job per check. The controller places inputs in a ConfigMap, the Job runs the check and prints returned files to its log, and the controller verifies those files against the log's manifest. See [Gate Jobs](#gate-jobs).
-5. **Status.** As each stage reports work, the controller updates `status.stage`, `status.stages`, and the stage condition. Once the pass finishes, it updates `Ready`, `Reconciling`, and `Stalled`, setting `observedGeneration` to the generation the pass started from (passes that retry before running stages keep the previous `observedGeneration`).
+1. Kubernetes increments `metadata.generation`, and the controller's informer queues a reconcile pass.
+2. The controller runs pre-pass checks and starts the [reconcile pass](#reconcile-passes).
+3. The stage runner compares input digests against `run.json` on the state volume and skips unchanged stages.
+4. Each running stage creates one [gate Job](#gate-jobs) per check and verifies the returned files against the Job's SHA-256 manifest.
+5. As stages progress, the controller updates `status.stage`, `status.stages`, and the active stage condition. When the pass finishes, the controller updates `Ready`, `Reconciling`, `Stalled`, and sets `observedGeneration` to the generation that started the pass. Passes that retry before executing any stage keep the previous `observedGeneration`.
 
-Once every stage up to `spec.until` passes, the controller stays idle until the next event. See [Controller fencing](#controller-fencing) for what happens if the controller loses its Lease mid-pass.
+Once every stage through `spec.until` passes, the controller waits idle for the next trigger. See [Controller fencing](#controller-fencing) for Lease loss handling during a pass.
 
 ## Reconcile passes
 
-An informer watches NarwhalFleet objects in the namespace and queues a pass on four events:
+The informer watches NarwhalFleet objects in its namespace and queues a pass on four triggers:
 
-- Fleet creation or deletion.
-- A `metadata.generation` change from editing `spec`.
-- A `requested-at` annotation change (set by `narwhal deploy run --target kubernetes` to trigger a pass without editing `spec`).
-- The 60-second resync timer, which catches external changes such as an unready engine node.
+- Creation or deletion of the NarwhalFleet resource.
+- A `metadata.generation` increment after a `spec` edit.
+- A change to the `requested-at` annotation (set by `narwhal deploy run --target kubernetes` to rerun without editing `spec`).
+- A 60-second periodic resync timer that picks up cluster changes such as an unready engine node.
 
-The reconcile loop runs one pass at a time in this order:
+The reconcile loop runs one pass at a time through five steps:
 
-1. If `spec.stopped` is true, delete fleet workloads and report the fleet stopped (volumes remain).
-2. Run deploy checks. A failed check stalls the fleet before creating anything.
-3. Prune older fleet run directories down to `spec.retainRuns`.
-4. Create any controller-generated Secrets requested by the fleet.
-5. Run the stage graph up to `spec.until`.
+1. When `spec.stopped` is `true`, delete fleet workloads, keep persistent volumes, and mark the fleet `Stopped`.
+2. Run pre-pass checks. Any rejection stalls the fleet before the controller creates workloads.
+3. Prune expired run directories down to `spec.retainRuns`.
+4. Create any missing controller-generated Secrets configured by the fleet.
+5. Execute the stage graph up to `spec.until`.
 
-Step 2 rejects a fleet if:
+### Pre-pass rejections
 
-- Its name isn't `fleet` (the only allowed name per namespace).
-- The installed custom resource definition (CRD) doesn't match this controller's schema.
-- The chart's admission policy or denying binding is missing.
-- Any fleet input is invalid, or `spec.engines.resources.runtimeClassName` isn't allowed by chart values.
-- `spec.routers` modifies storage on the existing router StatefulSet.
+Step 2 stalls the fleet immediately when any of these conditions holds:
 
-Each pass ends in one of five outcomes:
+- `metadata.name` is not `fleet` (each namespace permits one fleet named `fleet`).
+- The installed custom resource definition (CRD) differs from the controller's compiled schema.
+- The chart's admission policy or denying policy binding is absent from the cluster.
+- A NarwhalFleet field fails validation, or chart values disallow `spec.engines.resources.runtimeClassName`.
+- `spec.routers` changes volume storage on an existing router StatefulSet.
 
-- **Passed**: Every stage through `spec.until` succeeded. The controller waits for the next event.
-- **Stalled**: A deploy check refused the fleet, a stage failed, timed out, or rejected a key/input, the generated-Secret policy is missing, or a generated Secret doesn't have valid contents or fleet ownership.
-- **Retrying**: The pass was interrupted or raised an error, so the controller requeues with rate limiting.
-- **Stopped**: `spec.stopped` is true and workloads were deleted.
-- **Interrupted by an edit**: A concurrent fleet edit halted the pass. The fleet stays unready while a new pass starts for the new generation.
+### Pass outcomes
 
-Failed or timed-out stages and refused keys wait for an edit. The controller writes failed stages to `controller-stall.json` in the run directory and repeats the stall without rerunning stages until `metadata.generation` or `requested-at` changes. All other stalls re-evaluate on the next pass, clearing within 60 seconds once fixed.
+Each pass finishes in one of five states:
 
-Progress updates happen whenever a stage announces work, and outcomes write to fleet conditions at pass end. See [NarwhalFleet status](../reference/configuration/status.md) for condition definitions and [Kubernetes fleets](../troubleshooting/kubernetes.md) for stall recovery.
+| Outcome | Cause and controller behavior |
+| --- | --- |
+| Passed | Every stage through `spec.until` succeeded. The controller waits for the next trigger. |
+| Stalled | A pre-pass check rejected the fleet, a stage failed or timed out, or a stage rejected a key or input. A missing generated-Secret policy or an invalid or unowned generated Secret also stalls the pass. |
+| Retrying | A transient error or pod disruption interrupted the pass. The controller requeues with backoff. |
+| Stopped | `spec.stopped` is `true`, and the controller deleted all fleet workloads. |
+| Interrupted by an edit | A new fleet edit stopped the active pass. The fleet remains unready while a pass starts for the new generation. |
+
+Stage failures, stage timeouts, and rejected keys require a `spec` edit or `narwhal deploy run`. The controller writes the failure to `controller-stall.json` in the run directory and keeps reporting that stall without rerunning stages until `metadata.generation` or `requested-at` changes. All other stalls re-evaluate on the 60-second resync and clear once you fix the cluster resource. See [NarwhalFleet status](../reference/configuration/status.md) and [Kubernetes fleets](../troubleshooting/kubernetes.md).
 
 ### An edit during a pass
 
-If the fleet changes mid-pass, the controller compares the new input digests against the running pass. It cancels stages invalidated by changed inputs, lets already-running instances in other stages finish, and stops before the next stage instance. The pass also stops at the next stage instance if the edit affects no stages or fails validation. Setting `spec.stopped` or deleting the fleet cancels every running stage. See [Deployment stages](../reference/stages.md) for input-to-stage mappings.
+When `spec` changes during an active pass, the controller compares the new input digests against the running pass:
+
+- It cancels running stages whose inputs changed, while letting unaffected in-flight stage checks finish.
+- It stops the pass before starting the next step, even if the edit changed no stage inputs or failed validation.
+- It cancels all running stages immediately when `spec.stopped` becomes `true` or you delete the NarwhalFleet.
+
+See [Deployment stages](../reference/stages.md) for stage input dependencies.
 
 ### Engine nodes
 
-At the start of each pass, the controller reads every engine's node status and asks the lease-holding router which engines are excluded. A fleet whose stages all passed still reports not Ready if any engine node isn't Ready or any engine is excluded. Node losses and recoveries are logged.
+At the start of every pass, the controller checks Kubernetes node readiness for each engine and queries the primary router for excluded engines. Even when all stages pass, the controller sets `Ready` to `False` if any engine node is not `Ready` or the primary router excludes an engine. The controller logs node losses and recoveries.
 
 ## Gate Jobs
 
-Each check in the Kubernetes stage graph runs in-cluster as a Job called a gate. A gate executes one command (pinned to one node when node-scoped) and returns files to the controller.
+Every check in the Kubernetes stage graph runs in the cluster as a Kubernetes Job called a gate. Node-scoped gates pin their pod to the target node.
 
-- **Inputs**: The controller packs input files into a ConfigMap named after the Job. `python -m narwhal.deployment.kubernetes_gate` unpacks them before running the command.
-- **Returned files**: The wrapper prints each file to stdout as a `narwhal-file-gz` line, followed by a `narwhal-manifest` line carrying SHA-256 digests and sizes. The controller verifies every file against that manifest and rejects mismatches.
-- **Kept output**: Gates also store outputs and exit status under `jobs/<job name>` in the stage attempt directory on the state volume.
-- **Time limit**: Each Job sets `activeDeadlineSeconds` from its stage timeout, or its gate-kind default if unset.
-- **Retries**: Jobs set `backoffLimit: 0` so failed gates don't retry automatically. Kubernetes still replaces pods evicted by disruptions.
-- **Name**: Job names hash the fleet UID, stage, instance, attempt, and index alongside the gate kind, so later attempts never reuse names.
+| Attribute | Behavior |
+| --- | --- |
+| Input delivery | The controller writes input files into a ConfigMap named after the Job. `python -m narwhal.deployment.kubernetes_gate` unpacks them before running the check command. |
+| Output manifest | The gate wrapper prints each output file as a `narwhal-file-gz` log line, followed by a `narwhal-manifest` line with SHA-256 digests and byte sizes. The controller checks every file against that manifest. |
+| Saved artifacts | The controller saves gate outputs and exit codes under `jobs/<job name>` inside the stage attempt directory on the state volume. |
+| Deadline | Each Job sets `activeDeadlineSeconds` from the stage timeout, or from the gate-kind default when unset. |
+| Retry policy | Jobs set `backoffLimit: 0` so failed checks do not retry inside Kubernetes. Kubernetes still replaces pods evicted by node disruptions. |
+| Naming | Job names hash the fleet UID, stage, instance, attempt number, check index, and gate kind so retries never collide. |
 
-The controller records each created Job's name and UID. After a restart, a new controller pod adopts live Jobs whose UID and spec digest match the record, allowing long gates to survive restarts. Mismatched or unrecorded fleet-owned Jobs are deleted and recreated. If a fleet-owned Job has a different UID from the record, the attempt fails and the next attempt deletes it. It never deletes Jobs it doesn't own. Conflicts with other Jobs fail the stage and name the conflicting Job.
+### Controller restarts and Job adoption
 
-Failed or timed-out gate Jobs fail their stage. If failure came from pod disruption or an unready node, the pass is interrupted and retried later. Passing attempts delete their Jobs.
+The controller records the name and UID of every gate Job it creates and applies five ownership rules:
 
-See [Module commands](../reference/cli/modules.md) for wrapper flags.
+| Job state | Controller action |
+| --- | --- |
+| Live matching Job | After a restart, the new pod adopts any running Job whose UID and spec digest match `run.json`. Long-running gates survive controller restarts. |
+| Mismatched or unrecorded fleet Job | The controller deletes and recreates any fleet-owned Job whose spec disagrees with `run.json` or has no entry. |
+| Changed UID on a recorded Job | The controller fails the current stage attempt and deletes the stale Job on the next attempt. |
+| Foreign Job | The controller never deletes a Job it does not own. On a name collision, the controller fails the stage and reports the conflicting Job name. |
+| Finished Job | The controller deletes gate Jobs after a stage attempt passes. If a Job fails or times out, the controller fails the stage. If pod disruption or an unready node caused the failure, the controller interrupts and requeues the pass. |
+
+See [Module commands](../reference/cli/modules.md) for gate wrapper options.
 
 ## Controller fencing
 
-The controller acts only while holding a Kubernetes Lease named `controller.<API group>` in its namespace, separate from the router pair's Lease ([Router lease and failover](router-failover.md)).
+The controller mutates cluster state only while holding a Kubernetes Lease named `controller.<API group>` in its namespace. This Lease is separate from the router pair's serving Lease (see [Router lease and failover](router-failover.md)).
 
-The Lease has a 15-second duration. The controller renews it every 2 seconds and treats it as valid for 10 seconds after the last renewal, leaving a 5-second buffer before another pod can acquire it. Two checks stop a controller that lost the Lease:
+The Lease duration is 15 seconds, and the controller renews it every 2 seconds. The controller treats a renewal as locally valid for 10 seconds, leaving a 5-second margin before a replacement pod can acquire the Lease.
 
-- The API client rejects every non-`GET` request without a valid Lease and exits.
-- A watchdog checks the Lease every 0.5 seconds and exits on loss.
+Two guards stop a controller pod that loses its Lease:
 
-Exiting leaves Jobs running. The restarted pod waits for the Lease and adopts live Jobs from the interrupted pass.
+- The Kubernetes API client blocks every non-`GET` call without a valid local Lease and exits the process.
+- A background watchdog checks Lease validity every 0.5 seconds and exits the process on expiry.
 
-If a pass makes zero progress for 600 seconds, the controller stops renewing the Lease and exits once it expires. Stages report progress as they work.
+Exiting leaves active gate Jobs running so the replacement controller pod can adopt them after acquiring the Lease.
+
+If a pass records zero stage progress for 600 seconds, the controller stops renewing its Lease and exits once it expires.
 
 ## Fleet requests and exports
 
-Workstation commands (`narwhal fleet` and export commands) write request annotations onto the NarwhalFleet, and the controller posts responses to `status`. Each request carries a nonce matching its response.
+Workstation commands (`narwhal fleet` and diagnostic exports) write request annotations with a nonce onto the NarwhalFleet resource. The controller executes each request and writes the result and matching nonce into `status`.
 
-For fleet requests, the controller launches a `router-check` Job that sends `status`, `drain`, `readmit`, or `reset` to the routers and writes the result to `status.fleetRequests`. Mutating actions (`drain`, `readmit`, `reset`) also append to the run directory's action log. See [Draining and readmitting engines](../operate/drain.md).
+### Fleet actions (`status.fleetRequests`)
 
-For exports, the controller copies the run record and missing finished attempts into ConfigMaps owned by an export Job. The Job logs those ConfigMaps without mounting the state volume. The controller writes the Job name to `status.exports`, then records the log's SHA-256 digest and byte size on completion so the workstation can verify both. See [Collecting diagnostics](../operate/diagnostics.md).
+The controller runs `status`, `drain`, `readmit`, `join`, `remove`, `restart`, or `reset` against the routers and engine pods, and appends mutating actions to `fleet/actions.jsonl` on the state volume. See [Draining and readmitting](../operate/drain.md), [Restarting](../operate/restart-engines.md), and [Membership](../operate/membership.md).
 
-Both request types share four limits:
+### Run exports (`status.exports`)
 
-- Only one request of each kind runs at a time. Duplicates return `a fleet request is running; retry` or `an export is running; retry`.
-- At most one request of each kind starts every 5 seconds.
-- `status` retains the last 4 responses per kind.
-- Fleets without a run record reject both.
+The controller copies `run.json` and any unexported finished stage attempts into ConfigMaps owned by an export Job. The export Job prints those ConfigMaps to its pod log without mounting the state volume. The controller records the Job name, log byte size, and SHA-256 digest in `status.exports` for workstation verification. See [Collecting diagnostics](../operate/diagnostics.md).
 
-If the controller restarts mid-`drain`, `readmit`, or `reset`, it reports an unknown outcome. Check `narwhal fleet status` before retrying.
+The controller enforces four limits on fleet actions and exports:
+
+- At most one fleet request and one export run at a time. Concurrent requests return `a fleet request is running; retry` or `an export is running; retry`.
+- At most one request of each kind can start every 5 seconds.
+- `status` retains the 4 most recent responses of each kind.
+- The controller rejects both request types when the fleet has no run record.
+
+If the controller restarts during a mutating fleet action, it records an unknown outcome. Run `narwhal fleet status --target kubernetes` to inspect live state before retrying.
 
 ## State volume
 
-The controller mounts `state.claimName` at `/narwhal-state` (or `directEngines.stateClaim` when `directEngines` is set). The volume persists state across controller restarts:
+The controller mounts `state.claimName` at `/narwhal-state` (or `directEngines.stateClaim` when you set `directEngines`) and maintains two directory trees:
 
-- **`runs/<namespace>/<fleet UID>`**: Each fleet's run directory, holding its run record and attempt evidence. Using the UID ensures deleting and recreating a fleet starts fresh.
-- **`deploy/<run ID>`**: Each run's work tree.
+| Path | Contents |
+| --- | --- |
+| `runs/<namespace>/<fleet UID>` | Run record and stage attempt evidence for one NarwhalFleet UID. Deleting and recreating the NarwhalFleet allocates a new UID and starts a clean run directory. |
+| `deploy/<run ID>` | Working files for one deployment run. |
 
-Passes read the run record to reuse valid stages after restarts. The controller keeps the active fleet's directory, `spec.reuseFrom`, and the newest `spec.retainRuns` minus one older directories, deleting older ones after a Job empties each work tree. `status.previousRuns` lists UIDs eligible for `spec.reuseFrom`. See [Rerunning a deployment](../deploy/rerun.md).
+When pruning run directories, the controller keeps the active fleet's directory, any directory named in `spec.reuseFrom`, and the newest `spec.retainRuns - 1` older directories. Before deleting an expired directory, the controller runs a cleanup Job to empty its `deploy/<run ID>` tree. `status.previousRuns` lists retained UIDs available for `spec.reuseFrom`. See [Rerunning a deployment](../deploy/rerun.md).
 
-At startup, the controller checks its mount table for the NFS export behind the state volume and refuses any model volume pointing to the same export. See [Helm chart installation](../deploy/helm-chart.md) and [Helm chart values](../reference/configuration/helm-values.md).
+At startup, the controller inspects `/proc/self/mountinfo` for any NFS export backing `/narwhal-state` and refuses fleets whose model volume mounts that same NFS export. See [Helm chart installation](../deploy/helm-chart.md) and [Helm chart values](../reference/configuration/helm-values.md).

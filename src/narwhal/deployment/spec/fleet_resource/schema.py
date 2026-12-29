@@ -1,4 +1,4 @@
-"""OpenAPI schema and printer columns of the NarwhalFleet."""
+"""OpenAPI v3 schema and `kubectl` printer columns for NarwhalFleet."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from .identity import (
     ROUTER_TOKEN_SECRET,
     SHARED_SECRET,
     STAGES,
+    WATCH_REQUEST,
 )
 from .patterns import DNS_SUBDOMAIN, SHA256, TIME, UID
 from .rules import (
@@ -268,7 +269,17 @@ _STATUS = object_field(
                 {
                     "nonce": string_field("The request's nonce", 32, pattern=r"^[0-9a-f]{32}$"),
                     "verb": string_field(
-                        "The request's verb", 16, enum=["status", "drain", "readmit", "reset"]
+                        "The request's verb",
+                        16,
+                        enum=[
+                            "status",
+                            "drain",
+                            "readmit",
+                            "join",
+                            "remove",
+                            "restart",
+                            "reset",
+                        ],
                     ),
                     "job": string_field("The router-check Job's name", 63),
                     "outcome": string_field(
@@ -276,6 +287,22 @@ _STATUS = object_field(
                     ),
                     "result": string_field("The result document, as JSON", 32 * 1024),
                     "error": string_field("Reason the request failed", 1024),
+                },
+                required=["nonce"],
+            ),
+            4,
+            map_keys=["nonce"],
+        ),
+        "watch": array_field(
+            f"The controller's responses to the latest {WATCH_REQUEST} values",
+            object_field(
+                "One watch request's answer: the router-check Job running it and the latest "
+                "watch samples as JSON, or the failure reason",
+                {
+                    "nonce": string_field("The request's nonce", 32, pattern=r"^[0-9a-f]{32}$"),
+                    "job": string_field("The router-check Job's name", 63),
+                    "result": string_field("The latest watch samples, as JSON", 32 * 1024),
+                    "error": string_field("Reason the watch request failed", 1024),
                 },
                 required=["nonce"],
             ),

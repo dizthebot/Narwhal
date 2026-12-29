@@ -1,4 +1,4 @@
-"""Synthetic workload generation and request submission for the capacity trial."""
+"""Synthetic workload builder and fixed-rate request runner for capacity trials."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def private_json(path: Path, value: object) -> None:
 
 
 def provenance() -> dict:
-    """Host, build and command that identify a trial run."""
+    """Collect host, build, and CLI provenance metadata for a trial run."""
     meta = build.stamp()["meta"]
     return {
         "host": platform.node(),
@@ -67,16 +67,13 @@ def provenance() -> dict:
 
 SHARED_PREFIX = "shared-prefix-token-ids"
 MIN_SHARED_POOL = 16
-# Ordinary subword IDs in the vocabularies of the supported models: below their special tokens
-# and above the byte and control tokens that some tokenizers place first.
+# IDs 1000-1999 select ordinary subwords in supported models, above leading byte tokens and
+# below special tokens.
 FIXED_POOL = tuple(range(1000, 2000))
 
 
 def exact_token_ids(backend: str) -> bool:
-    """Whether a backend's streams carry token IDs.
-
-    False means one token in each chunk. A backend that provides neither raises ValueError.
-    """
+    """Return True when `backend` streams exact token IDs instead of single-token chunks."""
     dialect = backends.load(backend).dialect
     if not dialect.token_ids and not dialect.one_token_chunks:
         raise ValueError(
@@ -87,12 +84,12 @@ def exact_token_ids(backend: str) -> bool:
 
 
 def load_workload(path: Path) -> dict:
-    """Validated workload read from a file."""
+    """Load and validate a workload JSON file from `path`."""
     return validate_workload(json.loads(path.read_text()))
 
 
 def validate_workload(value: dict) -> dict:
-    """Check a workload document and return it."""
+    """Validate a workload dictionary against schema 1 and return it."""
     if value.get("schema") != 1 or value.get("kind") not in (
         "synthetic-token-length",
         SHARED_PREFIX,
@@ -129,7 +126,7 @@ def _tokens(seed: int | str, pool: list[int], count: int) -> list[int]:
 
 
 def prompt_for(workload: dict, sequence: int, run_seed: int = 0) -> list[int]:
-    """Prompt token IDs of one request of a workload."""
+    """Generate deterministic prompt token IDs for request `sequence` in `workload`."""
     pool, seed, length = workload["token_pool"], workload["seed"], workload["input_tokens"]
     if workload["kind"] != SHARED_PREFIX:
         return _tokens(seed + sequence, pool, length)
@@ -145,7 +142,7 @@ def prompt_for(workload: dict, sequence: int, run_seed: int = 0) -> list[int]:
 
 
 def body_for(workload: dict, sequence: int, run_seed: int = 0, *, token_ids: bool = True) -> dict:
-    """Completion request body of one request of a workload."""
+    """Build the streamed `/v1/completions` request body for `sequence` in `workload`."""
     body = {
         "model": workload["model"],
         "prompt": prompt_for(workload, sequence, run_seed),
@@ -165,7 +162,7 @@ def body_for(workload: dict, sequence: int, run_seed: int = 0, *, token_ids: boo
 def warmup_body(
     workload: dict, sequence: int, run_seed: int = 0, *, token_ids: bool = True
 ) -> dict:
-    """Completion request body of the warmup request, with a prefix outside every family."""
+    """Build a warmup `/v1/completions` body whose prefix avoids shared-prefix families."""
     if workload["kind"] == SHARED_PREFIX:
         workload = {**workload, "families": 0}
     return body_for(workload, sequence, run_seed, token_ids=token_ids)
@@ -182,10 +179,7 @@ async def request_one(
     *,
     token_ids: bool = True,
 ) -> dict[str, Any]:
-    """Send one streamed completion and record its outcome, TTFT and TPOT.
-
-    Without token IDs, each event with a choice counts as one output token.
-    """
+    """Send one streamed completion and return its outcome, token count, TTFT, and TPOT."""
     started = clock()
     row: dict[str, Any] = {
         "client_rid": rid,
@@ -285,7 +279,7 @@ async def request_one(
 
 
 def idle(state: dict) -> bool:
-    """Whether the router state shows no admitted, retained or resident work."""
+    """Return True when the router state shows no admitted, retained, or resident work."""
     admission = state["admission"]
     return (
         all(
@@ -305,7 +299,7 @@ async def poll_drain(
     *,
     headers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Poll the router state until it is idle, the deadline passes or a read fails."""
+    """Poll `/narwhal/state` until the router is idle, `timeout` expires, or a request fails."""
     deadline = time.monotonic() + timeout
     result: dict[str, Any] = {"condition": "timeout", "polls": 0}
     while True:
@@ -348,7 +342,7 @@ async def drain(
 
 
 def summary(rows: list[dict], args: argparse.Namespace, elapsed: float) -> dict[str, Any]:
-    """Attainment, throughput and latency percentiles of a trial."""
+    """Compute SLO attainment, throughput, and latency percentiles from completed trial rows."""
     valid = len(rows) == args.requests and all(
         r["sent"] and r["schedule_lag_s"] <= args.max_lag for r in rows
     )
@@ -392,7 +386,7 @@ def summary(rows: list[dict], args: argparse.Namespace, elapsed: float) -> dict[
 
 
 async def prepare(client: httpx.AsyncClient, base: str, args: argparse.Namespace) -> None:
-    """Request a seed completion, select the backend's token pool and write the workload files."""
+    """Request a seed completion, select the token pool, and write workload files."""
     response = await client.get(base + "/v1/models")
     response.raise_for_status()
     models = response.json()["data"]
@@ -482,8 +476,10 @@ async def run_trial(
     state: httpx.AsyncClient | None = None,
     state_base: str | None = None,
     router: Mapping[str, str] | None = None,
+    *,
+    activity: Any = None,
 ) -> int:
-    """Offer the workload at its rate, record every request and write the summary."""
+    """Send workload requests at `--rate`, record each outcome, and write `summary.json`."""
     state = state or client
     state_base = state_base or base
     run_id = getattr(args, "run_id", uuid.uuid4().hex)
@@ -522,11 +518,54 @@ async def run_trial(
     with open(
         args.out / "requests.jsonl", "x", opener=lambda p, flags: os.open(p, flags, 0o600)
     ) as output:
+        import bisect
+
+        completed_count = 0
+        within_count = 0
+        refused_count = 0
+        sorted_ttfts: list[float] = []
+        sorted_tpots: list[float] = []
+
+        def _percentile_sorted(ordered: list[float], p: int) -> float | None:
+            if not ordered:
+                return None
+            return ordered[max(0, math.ceil(len(ordered) * p / 100) - 1)]
 
         def record(row: dict) -> None:
+            nonlocal completed_count, within_count, refused_count
             rows.append(row)
             output.write(json.dumps(row, allow_nan=False) + "\n")
             output.flush()
+            if activity is not None:
+                if row.get("outcome") == "completed":
+                    completed_count += 1
+                    if row["ttft_s"] <= args.ttft and (
+                        row["output_tokens"] == 1
+                        or (row["tpot_s"] is not None and row["tpot_s"] <= args.tpot)
+                    ):
+                        within_count += 1
+                    if row.get("ttft_s") is not None:
+                        bisect.insort(sorted_ttfts, float(row["ttft_s"]))
+                    if row.get("tpot_s") is not None:
+                        bisect.insort(sorted_tpots, float(row["tpot_s"]))
+                elif row.get("outcome") in ("http_error", "client_schedule_miss") and row.get(
+                    "status"
+                ) in (None, 400, 429):
+                    refused_count += 1
+                failed = len(rows) - completed_count - refused_count
+                activity.record_trial(
+                    len(rows),
+                    args.requests,
+                    completed=completed_count,
+                    within_slo=within_count,
+                    refused=refused_count,
+                    failed=max(0, failed),
+                    required_attainment=args.attainment,
+                    ttft_p50=_percentile_sorted(sorted_ttfts, 50),
+                    ttft_p95=_percentile_sorted(sorted_ttfts, 95),
+                    tpot_p50=_percentile_sorted(sorted_tpots, 50),
+                    tpot_p95=_percentile_sorted(sorted_tpots, 95),
+                )
 
         async def send(sequence: int, scheduled: float) -> None:
             row = await request_one(
@@ -583,7 +622,7 @@ async def run_trial(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Argument parser of the load trial."""
+    """Build the CLI argument parser for `load_trial`."""
     parser = argparse.ArgumentParser(description=DESCRIPTION)
     parser.add_argument(
         "command",
@@ -591,143 +630,139 @@ def build_parser() -> argparse.ArgumentParser:
         help="action to take: prepare writes a workload file, run offers a workload to the router",
     )
     parser.add_argument(
-        "--base", required=True, help="HTTP origin of the router, with an optional path prefix"
+        "--base", required=True, help="router HTTP origin, with an optional path prefix"
     )
     parser.add_argument(
         "--unix-socket",
         type=Path,
-        help="Unix socket used for every request, such as an SSH forwarding socket. "
-        "--base then sets the scheme, the Host header and the path",
+        help="Unix socket for router requests, such as an SSH tunnel. "
+        "--base sets the URL scheme, Host header, and path",
     )
     parser.add_argument(
         "--state-socket",
         type=Path,
-        help="Unix socket for reading the router's /narwhal/state. Applies when "
-        "--unix-socket reaches a load balancer that forwards only the serving routes (default: "
-        "the connection used for the requests)",
+        help="Unix socket for /narwhal/state when --unix-socket reaches a serving-only load "
+        "balancer (default: --unix-socket)",
     )
     parser.add_argument(
         "--state-base",
-        help="HTTP origin for reading the router's /narwhal/state. Applies when --base is a load "
-        "balancer that forwards only the serving routes (default: --base)",
+        help="HTTP origin for /narwhal/state when --base reaches a serving-only load balancer "
+        "(default: --base)",
     )
     parser.add_argument(
         "--out",
         required=True,
         type=Path,
-        help="directory to create for the output files. It must not exist",
+        help="new output directory that must not exist yet",
     )
     parser.add_argument(
         "--api-key-env",
-        help="name of the environment variable that contains the bearer token of the requests",
+        help="environment variable that holds the request bearer token",
     )
     parser.add_argument(
         "--router-token-env",
-        help="name of the environment variable that contains the control token for the "
-        "requests to /narwhal/state. Applies to run",
+        help="environment variable that holds the control token for /narwhal/state during run",
     )
     parser.add_argument(
         "--backend",
         choices=backends.names(),
         default=backends.DEFAULT_BACKEND,
-        help="engine backend of the fleet. On a backend whose streams carry no token IDs, "
-        "prepare draws prompts from a fixed token ID pool, and run counts each streamed choice "
-        "as one output token (default: %(default)s)",
+        help="fleet engine backend (default: %(default)s). Without streamed token IDs, prepare "
+        "uses fixed IDs and run counts one token per choice",
     )
-    parser.add_argument("--workload", type=Path, help="workload file from prepare. run requires it")
     parser.add_argument(
-        "--expected-model", help="served model name the workload must contain. Applies to run"
+        "--workload", type=Path, help="workload JSON file from prepare (required for run)"
+    )
+    parser.add_argument(
+        "--expected-model",
+        help="served model name that the workload must match during run",
     )
     parser.add_argument(
         "--input-tokens",
         type=int,
         default=8192,
-        help="prompt tokens of each request. Applies to prepare (default: %(default)s)",
+        help="prompt tokens per request for prepare (default: %(default)s)",
     )
     parser.add_argument(
         "--output-tokens",
         type=int,
         default=128,
-        help="output tokens of each request. Applies to prepare (default: %(default)s)",
+        help="output tokens per request for prepare (default: %(default)s)",
     )
     parser.add_argument(
         "--seed",
         type=int,
         default=1729,
-        help="seed of the workload's prompts. Applies to prepare (default: %(default)s)",
+        help="random seed for workload prompts in prepare (default: %(default)s)",
     )
     parser.add_argument(
         "--prefix-tokens",
         type=int,
-        help="tokens of the prefix that the prompts of a shared-prefix workload start with. "
-        "Applies to prepare, with --families",
+        help="shared-prefix length in tokens for prepare (requires --families)",
     )
     parser.add_argument(
         "--families",
         type=int,
-        help="number of distinct prefixes of a shared-prefix workload. With 0, every prompt has "
-        "its own prefix. Applies to prepare, with --prefix-tokens",
+        help="distinct prefix families for prepare with --prefix-tokens "
+        "(0 gives each prompt a unique prefix)",
     )
     parser.add_argument(
         "--run-seed",
         type=int,
         default=0,
-        help="seed that varies the prompts between runs of one shared-prefix workload. Applies "
-        "to run (default: %(default)s)",
+        help="per-run seed that varies shared-prefix suffixes during run (default: %(default)s)",
     )
     parser.add_argument(
         "--rate",
         type=float,
         default=0.5,
-        help="requests offered per second. Applies to run (default: %(default)s)",
+        help="offered request rate per second for run (default: %(default)s)",
     )
     parser.add_argument(
         "--requests",
         type=int,
         default=200,
-        help="number of requests to offer. Applies to run (default: %(default)s)",
+        help="number of requests to send during run (default: %(default)s)",
     )
     parser.add_argument(
         "--ttft",
         type=float,
         default=2.0,
-        help="time to first token limit of a request, in seconds. Applies to run "
-        "(default: %(default)s)",
+        help="per-request TTFT budget in seconds for run (default: %(default)s)",
     )
     parser.add_argument(
         "--tpot",
         type=float,
         default=0.0333,
-        help="time per output token limit of a request, in seconds. Applies to run "
-        "(default: %(default)s)",
+        help="per-request TPOT budget in seconds for run (default: %(default)s)",
     )
     parser.add_argument(
         "--attainment",
         type=float,
         default=0.95,
-        help="fraction of the offered requests that must complete within --ttft and --tpot, "
-        "above 0 and at most 1. Applies to run (default: %(default)s)",
+        help="fraction of offered requests in (0, 1] that must meet --ttft and --tpot during "
+        "run (default: %(default)s)",
     )
     parser.add_argument(
         "--timeout",
         type=float,
         default=120.0,
-        help="seconds allowed for each request and for each wait for the router to drain "
+        help="timeout in seconds for each request and each router-drain wait "
         "(default: %(default)s)",
     )
     parser.add_argument(
         "--max-inflight",
         type=int,
         default=64,
-        help="requests in flight at once. A request that is due above this limit is not sent "
-        "and counts as a schedule miss (default: %(default)s)",
+        help="maximum concurrent requests in flight (default: %(default)s). Due requests above "
+        "this cap count as schedule misses without sending",
     )
     parser.add_argument(
         "--max-lag",
         type=float,
         default=0.05,
-        help="seconds that a request may start after its scheduled time. A later request is not "
-        "sent and counts as a schedule miss (default: %(default)s)",
+        help="maximum start lag in seconds after a request's scheduled time (default: "
+        "%(default)s). Later requests count as schedule misses without sending",
     )
     return parser
 
