@@ -14,6 +14,7 @@ from ...profiling.store import ProfileStore
 from ...types import LEG_CONNECTION, Instance, Phase, Request, Role
 from .. import costs
 from ..availability import EngineAvailability
+from ..capacity import decode_weights, prefill_weights
 from ..control import SLO, PrefillFloor, Thresholds
 from ..costs import Cost
 from ..health import DriftTracker
@@ -77,9 +78,11 @@ class GlobalScheduler:
         self.switch_requires_idle = False
         self.on_flip: Callable[[Instance, Role], None] | None = None
         self.switch_holds: dict[str, float] = {}
+        self.backfill_engines: frozenset[str] = frozenset()
         self.switch_hold_s = 15.0
         self.stale_handoff: Callable[[str, str], bool] | None = None
         self.recheck_cache_evidence: Callable[[Request, float], None] | None = None
+        self.unbacked_gpu_locality: Callable[[str], int] | None = None
         self.roles = RoleChanges(self, flip_history)
         self.unserved = 0
         self.outcomes = OutcomeWindow(clock, outcome_bucket_s, outcome_retained_s)
@@ -452,51 +455,81 @@ class GlobalScheduler:
 
     def cheapest_own_prefill(self, request: Request) -> float | None:
         """Return the shortest standalone prefill time for `request` across prefill candidates."""
+        candidates = self._prefill_candidates()
+        if request.priority == "P2" and self.backfill_engines:
+            candidates = [inst for inst in candidates if inst.iid in self.backfill_engines]
         floors = [
             prefill_seconds(profile, request) * self.monitor.prefill_correction(inst.iid)
-            for inst in self._prefill_candidates()
+            for inst in candidates
             if (profile := self.profiles.get(inst.iid)) is not None
         ]
         return min(floors) if floors else None
 
     def fleet_may_prefill_within(
-        self, request: Request, budget_s: float, unknown_caches: Collection[str] = ()
+        self,
+        request: Request,
+        budget_s: float,
+        unknown_caches: Collection[str] = (),
+        *,
+        unknown_host_caches: Collection[str] = (),
     ) -> bool:
         """Return True when any eligible engine can prefill `request` within `budget_s`."""
         for iid, inst in self.monitor.instances.items():
             if iid in self.pinned and inst.role is not Role.PREFILL:
+                continue
+            if (
+                request.priority == "P2"
+                and self.backfill_engines
+                and iid not in self.backfill_engines
+            ):
                 continue
             profiles = self.profiles.profiles_for_engine(iid)
             correction = self.monitor.prefill_correction(iid)
             if not profiles or any(
                 prefill_seconds(profile, request) * correction <= budget_s
                 or (iid in unknown_caches and profile.cached_ttft_a is not None)
+                or (iid in unknown_host_caches and profile.host_cached_ttft_a is not None)
                 for profile in profiles
             ):
                 return True
         return False
 
     def pool_load(self, role: Role) -> float:
-        """Return mean phase load across live engines in `role`, including prefill lenders."""
+        """Return capacity-weighted phase load across live engines in `role`, including lenders."""
+        live = self.live_instances()
         doing = [
             instance
-            for instance in self.live_instances()
+            for instance in live
             if instance.role is role or (role is Role.PREFILL and instance.prefill)
         ]
+        if not doing:
+            return 0.0
         phase_load = self.prefill_load if role is Role.PREFILL else self.decode_load
-        engines = (
-            sum(
-                not (
+        profiles = tuple(
+            profile for instance in live if (profile := self.profiles.get(instance.iid)) is not None
+        )
+        weights = (
+            prefill_weights(profiles)
+            if role is Role.PREFILL
+            else decode_weights(profiles, self.slo.tpot_s)
+        )
+        denom = (
+            math.fsum(
+                weights.get(instance.iid, 1.0)
+                for instance in doing
+                if not (
                     instance.role is Role.DECODE
                     and all(leg.borrowed for leg in instance.prefill.values())
                 )
-                for instance in doing
             )
             if role is Role.PREFILL
-            else len(doing)
+            else math.fsum(weights.get(instance.iid, 1.0) for instance in doing)
         )
-        load = math.fsum(phase_load(instance) for instance in doing)
-        return load / (engines or len(doing)) if doing else 0.0
+        total_weight = math.fsum(weights.get(instance.iid, 1.0) for instance in doing)
+        load = math.fsum(
+            phase_load(instance) * weights.get(instance.iid, 1.0) for instance in doing
+        )
+        return load / (denom or total_weight)
 
     def decode_exclusion(self, request: Request, exclude: Collection[str] = ()) -> set[str]:
         """Return engine IDs excluded from decode placement for `request`."""
@@ -533,6 +566,8 @@ class GlobalScheduler:
         live = self.live_instances(exclude=set(exclude))
         if self.builds is not None:
             live = self.decodable(live)
+        if request.priority == "P2" and self.backfill_engines:
+            live = [inst for inst in live if inst.iid in self.backfill_engines]
         pool = self.role_pool(Role.PREFILL, live)
         fresh = {inst.iid for inst in self._fresh_producers(pool)}
         return {inst.iid for inst in pool} - fresh
@@ -618,6 +653,8 @@ class GlobalScheduler:
             if self.builds is not None and not request.single_leg
             else instances
         )
+        if request.priority == "P2" and self.backfill_engines:
+            candidates = [inst for inst in candidates if inst.iid in self.backfill_engines]
         pool = self.role_pool(Role.PREFILL, candidates)
         if not self.prefill_on_decode:
             return pool, set()
@@ -780,7 +817,7 @@ class GlobalScheduler:
             request.borrowed = chosen.iid in borrowed
         if not served:
             self.unserved += 1
-        if request.phase is Phase.PREFILL and request.cached_tokens:
+        if request.phase is Phase.PREFILL and (request.cached_tokens or request.host_cached_tokens):
             request.cache_placement = self._cache_placement(
                 request, chosen, candidates, prices, probation, borrowed
             )
@@ -810,7 +847,7 @@ class GlobalScheduler:
         """Refresh prefix-cache evidence for a prefill request."""
         if (
             request.phase is Phase.PREFILL
-            and request.cached_tokens
+            and (request.cached_tokens or request.host_cached_tokens)
             and self.recheck_cache_evidence is not None
         ):
             self.recheck_cache_evidence(request, fresh_s)
@@ -874,7 +911,7 @@ class GlobalScheduler:
         if profile is None:
             return None
         correction = self.monitor.prefill_correction(chosen.iid)
-        return {
+        summary: dict[str, Any] = {
             "placed_iid": chosen.iid,
             "placed_cached_tokens": request.cached_tokens.get(chosen.iid, 0),
             "evidence_sequence": request.cache_sequences.get(chosen.iid),
@@ -883,6 +920,9 @@ class GlobalScheduler:
             "prefill_correction": correction,
             "cold_choice_iid": self._cold_choice(request, candidates, prices, probation, borrowed),
         }
+        if request.host_cached_tokens:
+            summary["placed_host_cached_tokens"] = request.host_cached_tokens.get(chosen.iid, 0)
+        return summary
 
     def _cold_choice(
         self,
@@ -950,6 +990,11 @@ class GlobalScheduler:
 
 
 def _cached_on(iid: str, request: Request, residents: Iterable[Request]) -> bool:
-    return request.cached_tokens.get(iid, 0) > 0 or any(
-        r.cached_tokens.get(iid, 0) > 0 for r in residents
+    return (
+        request.cached_tokens.get(iid, 0) > 0
+        or request.host_cached_tokens.get(iid, 0) > 0
+        or any(
+            r.cached_tokens.get(iid, 0) > 0 or r.host_cached_tokens.get(iid, 0) > 0
+            for r in residents
+        )
     )

@@ -1,4 +1,4 @@
-"""Kubernetes target handlers for `narwhal deploy` plan, run, status, and down."""
+"""Kubernetes target handlers for `narwhal deploy` plan, run, roll, status, and down."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from ... import command_results as results
+from ...terminal.activity_view import notify_completion
+from ...terminal.confirm import confirm_blast_radius
 from ..capacity import feasibility
 from ..capacity.estimate import UNDERIVED, config_path, estimate, estimate_field, workstation_config
 from ..capacity.estimate import priced as price_env
@@ -17,6 +19,7 @@ from ..pipeline import progress, run_record
 from ..pipeline.command_rows import (
     access_logs,
     decision_rows,
+    default_run,
     degraded,
     invalid,
     live_rows,
@@ -27,10 +30,12 @@ from ..pipeline.command_rows import (
 )
 from ..pipeline.run_record import RunLocked
 from ..pipeline.runner.contract import Decision, check_directory
+from ..provision import discovery
 from ..spec import fleet_env as spec_fleet_env
 from ..spec import inputs as deploy_inputs
 from ..spec import topology
 from ..spec.fleet_resource import identity as fleet_resource
+from ..spec.fleet_resource.crd import with_defaults
 from . import cli as kubernetes_cli
 from . import cluster as cluster_client
 from . import placement
@@ -135,6 +140,14 @@ def _cluster_plan(args: argparse.Namespace, env: dict[str, str]) -> int:
     config = workstation_config(args.model) if args.model is not None else None
     missing = "no first-token budget estimate: give --model with the model's config.json"
     priced, basis = _recorded_env(directory, fleet_env)
+    if parallel_errors := discovery.parallel_config_problems(priced, config):
+        message = "discover would refuse the fleet: " + spec_fleet_env.fleet_terms(
+            "; ".join(parallel_errors)
+        )
+        results.record_error("gate_failed", message, stage="plan")
+        results.set_status("failed_gate")
+        print(f"narwhal: deploy plan: {message}", file=sys.stderr)
+        return 1
     source = str(config_path(args.model)) if args.model is not None else ""
     estimated = estimate(args, priced, config, missing, estimate_field, basis, source=source)
     if estimated.code is not None:
@@ -187,7 +200,7 @@ def _cluster_plan(args: argparse.Namespace, env: dict[str, str]) -> int:
     return 0
 
 
-def _sync_cluster_view(view: progress.View, fleet: Mapping[str, Any]) -> None:
+def sync_cluster_view(view: progress.View, fleet: Mapping[str, Any]) -> None:
     """Update a live progress view from a NarwhalFleet status snapshot."""
     from ..provision.reuse import Check as ReuseCheck
 
@@ -228,11 +241,16 @@ def _sync_cluster_view(view: progress.View, fleet: Mapping[str, Any]) -> None:
             view.started(stage, instances[min(passed, len(instances) - 1)], 1)
     stage_name = status.get("stage") or "reconciling"
     engines = status.get("engines") or "0/0"
-    view.activity(f"stage {stage_name}  engines {engines}")
+    reconciling = found.get(fleet_resource.RECONCILING) or {}
+    rec_msg = str(reconciling.get("message") or "").strip()
+    extra = f"  ·  {rec_msg}" if rec_msg and rec_msg != f"stage {stage_name} runs" else ""
+    view.activity(f"stage {stage_name}  engines {engines}{extra}")
 
 
 def _cluster_run(args: argparse.Namespace, env: dict[str, str]) -> int:
     """Apply the fleet and follow reconciliation until ready or stalled."""
+    is_roll = getattr(args, "action", "run") == "roll"
+    action_name = "roll" if is_roll else "run"
     built = _cluster_fleet(args, env)
     if built is None:
         return 2
@@ -247,12 +265,13 @@ def _cluster_run(args: argparse.Namespace, env: dict[str, str]) -> int:
     if console is not None:
         view = progress.View(
             console,
-            title="narwhal deploy run",
+            title=f"narwhal deploy {action_name}",
+            frameless=is_roll,
             heading=progress.Heading(
                 fleet=namespace,
                 release="kubernetes",
                 hosts=namespace,
-                chips=("kubernetes", namespace),
+                chips=("kubernetes", "roll", namespace) if is_roll else ("kubernetes", namespace),
             ),
         )
         view.begin(list(KUBERNETES_GRAPH.stages.values()), {}, {})
@@ -276,10 +295,10 @@ def _cluster_run(args: argparse.Namespace, env: dict[str, str]) -> int:
             try:
                 live = session.apply(built.fleet)
             except kubernetes_cli.FleetConflict as error:
-                _conflict("run", error, "error", "apply_conflict")
+                _conflict(action_name, error, "error", "apply_conflict")
                 return 4
             except kubernetes_target.ClusterError as error:
-                if (refused := _refused("run", error)) is not None:
+                if (refused := _refused(action_name, error)) is not None:
                     return refused
                 raise
             unchanged = before is not None and (
@@ -300,7 +319,7 @@ def _cluster_run(args: argparse.Namespace, env: dict[str, str]) -> int:
                         stopped=False,
                         timeout_s=timeout,
                         stale_stall=stale,
-                        on_update=lambda item: _sync_cluster_view(view, item),
+                        on_update=lambda item: sync_cluster_view(view, item),
                     )
             else:
                 followed = session.follow(
@@ -317,16 +336,17 @@ def _cluster_run(args: argparse.Namespace, env: dict[str, str]) -> int:
                 )
                 return 130
             print(
-                "narwhal: deploy run: stopped following; the controller keeps running the fleet",
+                f"narwhal: deploy {action_name}: stopped following; the controller keeps "
+                "running the fleet",
                 file=sys.stderr,
             )
             return 130
-        data["evidence"] = _evidence(session, "run")
+        data["evidence"] = _evidence(session, action_name)
     fleet = followed.fleet or live
     data["fleet"] = kubernetes_cli.summary(fleet)
     if (directory / run_record.RECORD).is_file():
         data["run_id"] = run_record.read(directory)["run_id"]
-    return _followed(followed, data, directory, timeout, view=view)
+    return _followed(followed, data, directory, timeout, view=view, is_roll=is_roll)
 
 
 def _reused(directory: Path) -> dict[str, str]:
@@ -344,8 +364,10 @@ def _followed(
     timeout: float,
     *,
     view: progress.View | None = None,
+    is_roll: bool = False,
 ) -> int:
     """Report the terminal follow outcome and return the CLI exit code."""
+    action_name = "roll" if is_roll else "run"
     fleet = data["fleet"]
     if followed.outcome == "ready":
         reused = _reused(directory)
@@ -354,7 +376,7 @@ def _followed(
         results.set_data(data)
         if view is not None:
             view.succeeded(
-                "Kubernetes fleet is ready",
+                "Kubernetes rollout is ready" if is_roll else "Kubernetes fleet is ready",
                 [
                     ("Namespace", str(fleet["namespace"])),
                     ("Stage", str(fleet["stage"])),
@@ -362,6 +384,8 @@ def _followed(
                 ],
                 (f"narwhal fleet status --target kubernetes --run {directory}  # inspect fleet",),
             )
+            if is_roll:
+                notify_completion(view.console.file, title="narwhal deploy roll", status="done")
             return 0
         for stage, run_id in reused.items():
             print(f"{stage}: reuses run {run_id}'s evidence")
@@ -398,7 +422,8 @@ def _followed(
                 )
             else:
                 print(
-                    f"narwhal: deploy run: {name} {entry['status']}: {failure['message']}",
+                    f"narwhal: deploy {action_name}: {name} {entry['status']}: "
+                    f"{failure['message']}",
                     file=sys.stderr,
                 )
                 print(f"Recovery: {recovery}", file=sys.stderr)
@@ -419,12 +444,14 @@ def _followed(
                     )
                 )
             else:
-                print(f"narwhal: deploy run: {message}", file=sys.stderr)
+                print(f"narwhal: deploy {action_name}: {message}", file=sys.stderr)
         results.set_data(data)
         results.set_status(status)
+        if view is not None and is_roll:
+            notify_completion(view.console.file, title="narwhal deploy roll", status="failed")
         return exit_code
     if followed.outcome == "gone":
-        message = "the fleet was deleted, or made again, while the run followed it"
+        message = f"the fleet was deleted, or made again, while {action_name} followed it"
     else:
         message = (
             f"the fleet was neither ready nor stalled after {timeout:g} s; the controller keeps "
@@ -434,7 +461,23 @@ def _followed(
     code = "follow_timeout" if followed.outcome == "timeout" else "operation_failed"
     results.record_error(code, message, stage=fleet["stage"] or "fleet")
     results.set_status("error")
-    print(f"narwhal: deploy run: {message}", file=sys.stderr)
+    if view is not None:
+        view.failed(
+            progress.Failure(
+                key=str(fleet["stage"] or "fleet"),
+                status="error",
+                cause=message,
+                log="",
+                evidence=str(directory),
+                recovery=f"narwhal deploy status --target kubernetes --run {directory}",
+            )
+        )
+        if is_roll:
+            notify_completion(view.console.file, title="narwhal deploy roll", status="failed")
+        if not sys.stderr.isatty():
+            print(f"narwhal: deploy {action_name}: {message}", file=sys.stderr)
+    else:
+        print(f"narwhal: deploy {action_name}: {message}", file=sys.stderr)
     return 4
 
 
@@ -647,6 +690,18 @@ def _cluster_down(args: argparse.Namespace, env: dict[str, str]) -> int:
                 f"down changed nothing: {_own(managers)} the fleet's spec; set "
                 "spec.stopped through them"
             )
+        namespace = env.get(cluster_client.NAMESPACE) or "default"
+        if args.delete and not confirm_blast_radius(
+            command="narwhal deploy",
+            action="down --delete",
+            target_summary=f"kubernetes namespace {namespace} ({directory})",
+            impact=(
+                f"Stops the fleet and deletes the {fleet_resource.KIND} resource in {namespace}."
+            ),
+            assume_yes=bool(getattr(args, "yes", False)),
+        ):
+            results.set_status("interrupted")
+            return 130
         processes = _recorded_processes(session)
         uid = live["metadata"]["uid"]
         try:
@@ -693,9 +748,80 @@ def _cluster_down(args: argparse.Namespace, env: dict[str, str]) -> int:
     return 0
 
 
+def _only_roll_spec_changed(live: Mapping[str, Any], wanted: Mapping[str, Any]) -> str:
+    """Verify only `spec.engines.image` or `spec.release` differs between `live` and `wanted`."""
+    live_norm = with_defaults(dict(live))
+    wanted_norm = with_defaults(dict(wanted))
+    live_spec = dict(live_norm.get("spec") or {})
+    wanted_spec = dict(wanted_norm.get("spec") or {})
+    if live_spec.get("stopped"):
+        return "cannot roll a stopped fleet; start it with narwhal deploy run --target kubernetes"
+    live_spec.pop("stopped", None)
+    wanted_spec.pop("stopped", None)
+    live_spec.pop("until", None)
+    wanted_spec.pop("until", None)
+    live_spec.pop("release", None)
+    wanted_spec.pop("release", None)
+    live_engines = dict(live_spec.get("engines") or {})
+    wanted_engines = dict(wanted_spec.get("engines") or {})
+    live_engines.pop("image", None)
+    wanted_engines.pop("image", None)
+    live_spec["engines"] = live_engines
+    wanted_spec["engines"] = wanted_engines
+    if live_spec != wanted_spec:
+        return (
+            "only spec.engines.image or spec.release may change for narwhal deploy roll; "
+            "run narwhal deploy run --target kubernetes for other fleet changes"
+        )
+    return ""
+
+
+def _cluster_roll(args: argparse.Namespace, env: dict[str, str]) -> int:
+    """Roll `spec.engines.image` or `spec.release` on a Kubernetes fleet and follow until ready."""
+    refused: list[str] = []
+    if getattr(args, "stop_after", None) is not None:
+        refused.append("--stop-after applies on SSH hosts only")
+    if getattr(args, "allow_outage", False):
+        refused.append("--allow-outage applies on single-router SSH fleets only")
+    if refused:
+        invalid("roll", refused)
+        return 2
+    args.until = None
+    built = _cluster_fleet(args, env)
+    if built is None:
+        return 2
+    if args.run is None:
+        args.run = default_run(args)
+    directory = args.run.resolve()
+    directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.mkdir(mode=0o700, exist_ok=True)
+    check_directory(directory)
+    session = kubernetes_cli.Session(directory, env)
+    session.check_target()
+    live = session.live()
+    if live is None:
+        invalid(
+            "roll",
+            [
+                f"{env.get(cluster_client.NAMESPACE)} holds no {fleet_resource.KIND}; "
+                "deploy the fleet first with narwhal deploy run --target kubernetes"
+            ],
+        )
+        return 2
+    managers = kubernetes_cli.spec_managers(live)
+    if not managers and (problem := _only_roll_spec_changed(live, built.fleet)):
+        results.record_error("gate_failed", problem, stage="roll")
+        results.set_status("failed_gate")
+        print(f"narwhal: deploy roll: {problem}", file=sys.stderr)
+        return 1
+    args.until = None
+    return _cluster_run(args, env)
+
+
 CLUSTER_COMMANDS: dict[str, Any] = {
     "plan": _cluster_plan,
     "run": _cluster_run,
+    "roll": _cluster_roll,
     "status": _cluster_status,
     "down": _cluster_down,
 }

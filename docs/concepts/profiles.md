@@ -44,6 +44,8 @@ cached_prefill_time = cached_ttft_a * (2 * prefix * suffix + suffix^2)
 
 The scheduler adds `ttft_split` whenever the suffix ends mid-block. If a request falls outside the measured prefix or suffix range (or the profile has no warm fit), the scheduler uses the cold curve. See [Prefix residency](prefix-residency.md).
 
+When an engine enables host-RAM KV tiering, `narwhal-profile` primes prefixes into host memory and verifies residency through `/v1/residency`. It fits `host_cached_ttft_*` with the same four-feature model and 20% cross-validation limit. On untiered engines, `narwhal-profile` skips extra probing and omits all `host_cached_*` fields. `narwhal-check` validates `host_cached_cv_mape`, domain span, and monotonicity between GPU-warm and cold predictions whenever those fields are present.
+
 ### Queue time
 
 Single-prompt sweeps miss the batching overhead added when prompts queue on a busy engine. After the cold sweep, `narwhal-profile` runs concurrent bursts:
@@ -81,7 +83,7 @@ The router applies fitted curves only inside their measured bounds. Each profile
 
 For example, when `decode_max_requests` is `8`, a ninth concurrent stream falls outside the measured domain. The scheduler sees zero headroom for nine streams, so no decode estimate meets budget. The role controller assigns an infinite TPOT ratio to splits requiring nine streams per decode engine (see [Role control](role-control.md#split-score)). Re-profile with a wider sweep to serve higher concurrency (see [Profiling engines](../measure/profiling.md)).
 
-When multiple engines share a GPU, each engine keeps one profile per group role mix and engine role, and the router selects the profile matching the group's live split.
+When multiple engines share a GPU, each engine stores one profile per group role mix and role. The router selects the profile matching the group's live split.
 
 ## Validation
 

@@ -244,9 +244,9 @@ def test_build_records_writes_a_fleet_and_launch_records_for_two_hosts(tmp_path)
 
     fleet, launches, sources, derived = build_records(hosts, ENV, OBSERVED, tmp_path / "discover")
 
-    assert [(e["iid"], e["role"]) for e in fleet["engines"]] == [
-        ("n1", "prefill"),
-        ("n2", "decode"),
+    assert [(e["iid"], e["role"], e["node"]) for e in fleet["engines"]] == [
+        ("n1", "prefill", "node-1"),
+        ("n2", "decode", "node-2"),
     ]
     assert fleet["hardware"] == {
         "accelerator": "gpu-a",
@@ -315,8 +315,11 @@ def observing(role, **changes):
         pytest.param({"NARWHAL_NODE_2_GPU_IDS": "7"}, OBSERVED, "engine-2: GPU_IDS", id="gpu-ids"),
         pytest.param(
             {},
-            observing("engine-2", gpus=inspected("", ("0", "1"))["gpus"]),
-            "matching GPU",
+            observing(
+                "engine-2",
+                gpus=[{**inspected("", ("0",))["gpus"][0], "name": "NVIDIA A100"}],
+            ),
+            "same GPU product",
             id="shapes",
         ),
         pytest.param(

@@ -10,6 +10,7 @@ from statistics import median
 
 from ..profiling.model import Profile
 from ..types import Request, Role
+from .capacity import decode_token_weights, profiles_homogeneous
 from .monitor import InstanceMonitor
 from .prefill import batched_prefill_seconds, warm_prefill_time
 from .scheduler.placement import GlobalScheduler
@@ -42,15 +43,25 @@ class Demand:
 
 @dataclass(frozen=True)
 class Arrival:
-    """Arriving request prompt length and per-engine cached token counts."""
+    """Arriving request prompt length and per-engine GPU and host cached token counts."""
 
     input_len: int
     cached: tuple[tuple[str, int], ...] = ()
+    host_cached: tuple[tuple[str, int], ...] = ()
 
     @classmethod
-    def of(cls, input_len: int, cached_tokens: Mapping[str, int] | None = None) -> Arrival:
-        """Build an `Arrival` with sorted per-engine cached token counts."""
-        return cls(input_len, tuple(sorted((cached_tokens or {}).items())))
+    def of(
+        cls,
+        input_len: int,
+        cached_tokens: Mapping[str, int] | None = None,
+        host_cached_tokens: Mapping[str, int] | None = None,
+    ) -> Arrival:
+        """Build an `Arrival` with sorted per-engine GPU and host cached token counts."""
+        return cls(
+            input_len,
+            tuple(sorted((cached_tokens or {}).items())),
+            tuple(sorted((host_cached_tokens or {}).items())),
+        )
 
 
 ArrivalObservation = tuple[Cohort[Arrival] | None, Cohort[tuple[int, int]] | None]
@@ -71,6 +82,7 @@ class DemandModel:
         *,
         window_s: float,
         bucket_s: float,
+        track_p01: bool = False,
     ) -> None:
         self.monitor = monitor
         self.scheduler = scheduler
@@ -83,7 +95,20 @@ class DemandModel:
             tuple[tuple[int, ...], frozenset[str] | None],
             tuple[
                 tuple[Profile, ...],
-                dict[tuple[int, tuple[tuple[str, int], ...]], tuple[float, bool]],
+                dict[
+                    tuple[int, tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]],
+                    tuple[float, bool],
+                ],
+            ],
+        ] = {}
+        self._pool_arrival_prices: dict[
+            tuple[int, ...],
+            tuple[
+                tuple[Profile, ...],
+                dict[
+                    tuple[int, tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]],
+                    float,
+                ],
             ],
         ] = {}
         self._capacities: dict[
@@ -95,7 +120,9 @@ class DemandModel:
             dict[tuple[int, int, bool], tuple[tuple[int, int], tuple[int, int]] | None],
         ] = (None, {})
         self.started_at = clock()
+        self.track_p01 = track_p01
         self.unsized_pending = 0
+        self.p01_unsized_pending = 0
         self.unsized = DemandWindow[bool](
             clock, retained_s=window_s, bucket_s=bucket_s, merge=lambda a, b: a, max_shapes=1
         )
@@ -117,16 +144,55 @@ class DemandModel:
         self.residency = DemandWindow[float](
             clock, retained_s=window_s, bucket_s=bucket_s, merge=max
         )
+        self.p01_unsized: DemandWindow[bool] | None = (
+            DemandWindow[bool](
+                clock, retained_s=window_s, bucket_s=bucket_s, merge=lambda a, b: a, max_shapes=1
+            )
+            if track_p01
+            else None
+        )
+        self.p01_arrivals: DemandWindow[Arrival] | None = (
+            DemandWindow[Arrival](
+                clock, retained_s=window_s, bucket_s=bucket_s, merge=_merge_arrivals
+            )
+            if track_p01
+            else None
+        )
+        self.p01_expected_decode: DemandWindow[tuple[int, int]] | None = (
+            DemandWindow[tuple[int, int]](
+                clock,
+                retained_s=window_s,
+                bucket_s=bucket_s,
+                merge=lambda a, b: (max(a[0], b[0]), max(a[1], b[1]) if a[1] and b[1] else 0),
+            )
+            if track_p01
+            else None
+        )
+        self.p01_residency: DemandWindow[float] | None = (
+            DemandWindow[float](clock, retained_s=window_s, bucket_s=bucket_s, merge=max)
+            if track_p01
+            else None
+        )
         self.last_demand = Demand(0.0, 0.0, 0, 0)
 
-    def resolve_unsized(self, *, at: float, retain: bool) -> None:
+    def resolve_unsized(self, *, at: float, retain: bool, p01: bool = False) -> None:
         """Decrement pending unsized offers and optionally record one in the unsized window."""
         self.unsized_pending -= 1
         if retain:
             self.unsized.add(True, at=at)
+        if p01 and self.p01_unsized is not None:
+            self.p01_unsized_pending = max(0, self.p01_unsized_pending - 1)
+            if retain:
+                self.p01_unsized.add(True, at=at)
 
-    def arrival_count(self, since: float | None = None) -> int:
+    def arrival_count(self, since: float | None = None, *, p01_only: bool = False) -> int:
         """Return sized, unsized, and pending arrival counts since `since` or within the window."""
+        if p01_only and self.p01_arrivals is not None and self.p01_unsized is not None:
+            return (
+                self.p01_arrivals.count(since)
+                + self.p01_unsized.count(since)
+                + self.p01_unsized_pending
+            )
         return self.arrivals.count(since) + self.unsized.count(since) + self.unsized_pending
 
     def saw_arrival(
@@ -135,13 +201,20 @@ class DemandModel:
         *,
         wanted_len: int | None = None,
         at: float | None = None,
+        priority: str = "P0",
     ) -> ArrivalObservation:
         """Record an arriving request's prompt and requested output lengths."""
         seen = self._clock() if at is None else at
-        arrival = self.arrivals.add(Arrival(input_len), at=seen)
+        arr_value = Arrival(input_len)
+        arrival = self.arrivals.add(arr_value, at=seen)
         expected = None
         if wanted_len is not None:
-            expected = self.expected_decode.add((input_len, max(0, wanted_len)), at=seen)
+            exp_value = (input_len, max(0, wanted_len))
+            expected = self.expected_decode.add(exp_value, at=seen)
+        if self.p01_arrivals is not None and priority != "P2":
+            self.p01_arrivals.add(arr_value, at=seen)
+            if wanted_len is not None and self.p01_expected_decode is not None:
+                self.p01_expected_decode.add((input_len, max(0, wanted_len)), at=seen)
         return arrival, expected
 
     def resize_arrival(
@@ -152,22 +225,47 @@ class DemandModel:
         *,
         at: float,
         cached_tokens: dict[str, int] | None = None,
+        host_cached_tokens: dict[str, int] | None = None,
+        priority: str = "P0",
     ) -> Cohort[Arrival] | None:
-        """Update a recorded arrival with its final size and cached tokens."""
+        """Update a recorded arrival with its final size and GPU and host cached tokens."""
         arrival, expected = observation
-        repriced = self.arrivals.replace(arrival, Arrival.of(input_len, cached_tokens), at=at)
-        self.expected_decode.replace(expected, (input_len, max(0, wanted_len)), at=at)
+        old_arrival = arrival.value if arrival is not None else None
+        old_expected = expected.value if expected is not None else None
+        new_arrival = Arrival.of(input_len, cached_tokens, host_cached_tokens)
+        new_expected = (input_len, max(0, wanted_len))
+        repriced = self.arrivals.replace(arrival, new_arrival, at=at)
+        self.expected_decode.replace(expected, new_expected, at=at)
+        if self.p01_arrivals is not None and priority != "P2":
+            if old_arrival is not None:
+                self.p01_arrivals.replace(
+                    self.p01_arrivals.find(old_arrival, at=at), new_arrival, at=at
+                )
+            if old_expected is not None and self.p01_expected_decode is not None:
+                self.p01_expected_decode.replace(
+                    self.p01_expected_decode.find(old_expected, at=at), new_expected, at=at
+                )
         return repriced
 
     def reprice_arrival(self, request: Request) -> None:
         """Update a request's recorded arrival with its latest prefix-cache counts."""
         if request.demand_arrival is None or request.arrived_at is None:
             return
+        old_arrival = request.demand_arrival.value
+        new_arrival = Arrival.of(
+            request.input_len, request.cached_tokens, request.host_cached_tokens
+        )
         request.demand_arrival = self.arrivals.replace(
             request.demand_arrival,
-            Arrival.of(request.input_len, request.cached_tokens),
+            new_arrival,
             at=request.arrived_at,
         )
+        if self.p01_arrivals is not None and request.priority != "P2":
+            self.p01_arrivals.replace(
+                self.p01_arrivals.find(old_arrival, at=request.arrived_at),
+                new_arrival,
+                at=request.arrived_at,
+            )
 
     def saw_completion(
         self,
@@ -182,7 +280,30 @@ class DemandModel:
 
     def sample(self) -> None:
         """Sample resident decode load across the fleet as a fraction of TPOT capacity."""
+        live = tuple(self.scheduler.live_instances())
+        live_profiles = tuple(
+            profile
+            for inst in live
+            if (profile := self.scheduler.profiles.get(inst.iid)) is not None
+        )
+        eff_correction = self._decode_correction()
+        weights = decode_token_weights(
+            live_profiles, self.scheduler.slo.tpot_s, correction=eff_correction
+        )
+        budget = (
+            self.scheduler.slo.tpot_s / eff_correction
+            if eff_correction > 0.0
+            else self.scheduler.slo.tpot_s
+        )
+        live_caps = [p.max_tokens(budget, 1) for p in live_profiles]
+        mean_live_cap = (
+            math.fsum(live_caps) / len(live_caps)
+            if live_caps and all(0.0 < cap < math.inf for cap in live_caps)
+            else 0.0
+        )
         resident = 0.0
+        p01_resident = 0.0
+        track_p01 = self.p01_residency is not None
         for inst in self.monitor.instances.values():
             profile = self.scheduler.profiles.get(inst.iid)
             if profile is None or not inst.decode:
@@ -193,8 +314,19 @@ class DemandModel:
                 len(inst.decode),
             )
             if ceiling > 0:
-                resident += inst.decode_tokens() / ceiling
+                if inst.iid in weights:
+                    weight = weights[inst.iid]
+                elif mean_live_cap > 0.0:
+                    cap = profile.max_tokens(budget, 1)
+                    weight = cap / mean_live_cap if 0.0 < cap < math.inf else 1.0
+                else:
+                    weight = 1.0
+                resident += (inst.decode_tokens() / ceiling) * weight
+                if track_p01:
+                    p01_resident += (inst.non_p2_decode_tokens() / ceiling) * weight
         self.residency.add(resident)
+        if self.p01_residency is not None:
+            self.p01_residency.add(p01_resident)
 
     def _decode_correction(self) -> float:
         values = [
@@ -222,13 +354,14 @@ class DemandModel:
         estimates: OutputEstimates | None = None,
         correction: float | None = None,
         resident_s: float | None = None,
+        p01_only: bool = False,
     ) -> tuple[float, float]:
         """Estimate prefill and decode demand in engines over a time window."""
         window = horizon_s if horizon_s is not None else window_s
         profiles = tuple(
             row
-            for iid in self.monitor.instances
-            if (row := self.scheduler.profiles.get(iid)) is not None
+            for inst in self.scheduler.live_instances()
+            if (row := self.scheduler.profiles.get(inst.iid)) is not None
         )
         priced = self.price_profiles(
             now,
@@ -240,14 +373,18 @@ class DemandModel:
             correction=correction,
             prefill_iids={inst.iid for inst in self.scheduler.live_instances(Role.PREFILL)},
             resident_s=resident_s,
+            p01_only=p01_only,
         )
-        if horizon_s is None:
+        if horizon_s is None and not p01_only:
             self.last_demand = priced
         return priced.prefill_engines, priced.decode_engines
 
-    def resident_demand(self, now: float, window_s: float) -> float:
+    def resident_demand(self, now: float, window_s: float, *, p01_only: bool = False) -> float:
         """Return mean resident decode load in engines over `window_s`."""
-        residents = list(self.residency.rows(now - window_s))
+        source = (
+            self.p01_residency if p01_only and self.p01_residency is not None else self.residency
+        )
+        residents = list(source.rows(now - window_s))
         count = sum(row.count for row in residents)
         return math.fsum(row.value * row.count for row in residents) / count if count else 0.0
 
@@ -263,16 +400,35 @@ class DemandModel:
         correction: float | None = None,
         prefill_iids: Collection[str] | None = None,
         resident_s: float | None = None,
+        p01_only: bool = False,
     ) -> Demand:
         """Compute fleet demand over a window using the given engine profiles."""
+        use_p01 = (
+            p01_only
+            and self.p01_arrivals is not None
+            and self.p01_expected_decode is not None
+            and self.p01_unsized is not None
+        )
+        arrivals_win = (
+            self.p01_arrivals if use_p01 and self.p01_arrivals is not None else self.arrivals
+        )
+        expected_win = (
+            self.p01_expected_decode
+            if use_p01 and self.p01_expected_decode is not None
+            else self.expected_decode
+        )
+        unsized_win = self.p01_unsized if use_p01 and self.p01_unsized is not None else self.unsized
+        unsized_pend = self.p01_unsized_pending if use_p01 else self.unsized_pending
         window = horizon_s if horizon_s is not None else window_s
         span = min(window, max(step_s, now - self.started_at))
         h0 = now - window
-        parsed = self.arrivals.count(h0)
-        unsized = self.unsized.count(h0) + self.unsized_pending
+        parsed = arrivals_win.count(h0)
+        unsized = unsized_win.count(h0) + unsized_pend
         estimates = self._output_estimates() if estimates is None else estimates
-        resident = self.resident_demand(now, window_s if resident_s is None else resident_s)
-        arrivals = self.arrival_count(now - window_s)
+        resident = self.resident_demand(
+            now, window_s if resident_s is None else resident_s, p01_only=use_p01
+        )
+        arrivals = self.arrival_count(now - window_s, p01_only=use_p01)
         observations = self.observed_decode.count(now - 4 * window_s)
         if not profiles:
             return Demand(
@@ -288,8 +444,8 @@ class DemandModel:
         prefill = 0.0
         beyond = 0
         prices = self._prices_for(profiles, prefill_iids)
-        for row in self.arrivals.rows(h0):
-            shape = (row.value.input_len, row.value.cached)
+        for row in arrivals_win.rows(h0):
+            shape = (row.value.input_len, row.value.cached, row.value.host_cached)
             if shape not in prices:
                 prices[shape] = (
                     self._arrival_price(profiles, *shape, prefill_iids),
@@ -304,7 +460,7 @@ class DemandModel:
         first_token_wait = round(self.scheduler.slot_lead_s() + self.scheduler.handoff_s(), 3)
         capacities = self._capacities_for(profiles, correction, first_token_wait)
         buckets = self._shapes_for(estimates)
-        for expected_row in self.expected_decode.rows(h0):
+        for expected_row in expected_win.rows(h0):
             input_len, wanted_len = expected_row.value
             expected_shape = (input_len, wanted_len, expected_row.overflow)
             if expected_shape not in buckets:
@@ -352,7 +508,10 @@ class DemandModel:
 
     def _prices_for(
         self, profiles: tuple[Profile, ...], prefill_iids: Collection[str] | None
-    ) -> dict[tuple[int, tuple[tuple[str, int], ...]], tuple[float, bool]]:
+    ) -> dict[
+        tuple[int, tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]],
+        tuple[float, bool],
+    ]:
         key = (
             tuple(id(p) for p in profiles),
             None if prefill_iids is None else frozenset(prefill_iids),
@@ -411,20 +570,195 @@ class DemandModel:
         ]
         return math.fsum(values) / len(values) if values else None
 
+    def _pool_prices_for(
+        self, prefill_profiles: tuple[Profile, ...]
+    ) -> dict[tuple[int, tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]], float]:
+        key = tuple(id(p) for p in prefill_profiles)
+        if (
+            key not in self._pool_arrival_prices
+            and len(self._pool_arrival_prices) >= _PRICE_MEMO_SETS
+        ):
+            self._pool_arrival_prices.clear()
+        prices = self._pool_arrival_prices.setdefault(key, (prefill_profiles, {}))[1]
+        if len(prices) > _PRICE_MEMO_LIMIT:
+            prices.clear()
+        return prices
+
+    @staticmethod
+    def _pool_arrival_price(
+        prefill_profiles: tuple[Profile, ...],
+        length: int,
+        cached: tuple[tuple[str, int], ...],
+        host_cached: tuple[tuple[str, int], ...] = (),
+    ) -> float:
+        times = [batched_prefill_seconds(p, length) for p in prefill_profiles]
+        if any(t <= 0.0 for t in times):
+            return 0.0
+        cold = 1.0 / math.fsum(1.0 / t for t in times)
+        if not cached and not host_cached:
+            return cold
+        gpu_tokens = dict(cached)
+        host_tokens = dict(host_cached)
+        warm = (
+            cold
+            * (
+                batched_prefill_seconds(
+                    p, length, gpu_tokens.get(p.iid, 0), host_tokens.get(p.iid, 0)
+                )
+                / t_cold
+            )
+            for p, t_cold in zip(prefill_profiles, times, strict=True)
+            if warm_prefill_time(p, length, gpu_tokens.get(p.iid, 0), host_tokens.get(p.iid, 0))
+            is not None
+        )
+        return min((cold, *warm))
+
+    def price_decode_pool_load(
+        self,
+        now: float,
+        *,
+        window_s: float,
+        step_s: float,
+        decode_profiles: tuple[Profile, ...],
+        horizon_s: float | None = None,
+        estimates: OutputEstimates | None = None,
+        correction: float | None = None,
+    ) -> tuple[float, bool]:
+        """Compute arrival decode load as a fraction of `decode_profiles`' combined capacity."""
+        if not decode_profiles:
+            return 0.0, False
+        window = horizon_s if horizon_s is not None else window_s
+        span = min(window, max(step_s, now - self.started_at))
+        h0 = now - window
+        parsed = self.arrivals.count(h0)
+        unsized = self.unsized.count(h0) + self.unsized_pending
+        complete = parsed > 0 or not unsized
+        estimates = self._output_estimates() if estimates is None else estimates
+        correction = self._decode_correction() if correction is None else correction
+        first_token_wait = round(self.scheduler.slot_lead_s() + self.scheduler.handoff_s(), 3)
+        capacities = self._capacities_for(decode_profiles, correction, first_token_wait)
+        buckets = self._shapes_for(estimates)
+        expected_decode = 0.0
+        pool_size = len(decode_profiles)
+        for expected_row in self.expected_decode.rows(h0):
+            input_len, wanted_len = expected_row.value
+            expected_shape = (input_len, wanted_len, expected_row.overflow)
+            if expected_shape not in buckets:
+                output_len = (
+                    wanted_len
+                    if expected_row.overflow
+                    else self._expected_output(input_len, wanted_len, estimates)
+                )
+                buckets[expected_shape] = (
+                    (
+                        (self._capacity_bucket(input_len), self._capacity_bucket(output_len)),
+                        (input_len, output_len),
+                    )
+                    if output_len
+                    else None
+                )
+            shapes = buckets[expected_shape]
+            if shapes is None:
+                complete = False
+                continue
+            key, exact = shapes
+            if key not in capacities:
+                capacities[key] = self._shape_capacity(
+                    decode_profiles, key, correction, first_token_wait
+                )
+            capacity = capacities[key]
+            if not capacity:
+                if exact not in capacities:
+                    capacities[exact] = self._shape_capacity(
+                        decode_profiles, exact, correction, first_token_wait
+                    )
+                capacity = capacities[exact]
+            if not capacity:
+                complete = False
+                continue
+            expected_decode += expected_row.count / (span * capacity * pool_size)
+        scale = (parsed + unsized) / parsed if parsed else 1.0
+        return expected_decode * scale, complete
+
+    def price_pool_loads(
+        self,
+        now: float,
+        *,
+        window_s: float,
+        step_s: float,
+        prefill_profiles: tuple[Profile, ...],
+        decode_profiles: tuple[Profile, ...],
+        horizon_s: float | None = None,
+        estimates: OutputEstimates | None = None,
+        correction: float | None = None,
+    ) -> tuple[float, float, bool]:
+        """Compute arrival prefill and decode loads as fractions of each pool's capacity."""
+        window = horizon_s if horizon_s is not None else window_s
+        span = min(window, max(step_s, now - self.started_at))
+        h0 = now - window
+        parsed = self.arrivals.count(h0)
+        unsized = self.unsized.count(h0) + self.unsized_pending
+        scale = (parsed + unsized) / parsed if parsed else 1.0
+        prefill = 0.0
+        if prefill_profiles:
+            prices = self._pool_prices_for(prefill_profiles)
+            for row in self.arrivals.rows(h0):
+                shape = (row.value.input_len, row.value.cached, row.value.host_cached)
+                if shape not in prices:
+                    prices[shape] = self._pool_arrival_price(prefill_profiles, *shape)
+                prefill += prices[shape] * row.count / span
+        decode_load, complete = self.price_decode_pool_load(
+            now,
+            window_s=window_s,
+            step_s=step_s,
+            decode_profiles=decode_profiles,
+            horizon_s=horizon_s,
+            estimates=estimates,
+            correction=correction,
+        )
+        complete = complete and bool(prefill_profiles)
+        return prefill * scale * self._prefill_correction(), decode_load, complete
+
     @staticmethod
     def _arrival_price(
         profiles: tuple[Profile, ...],
         length: int,
         cached: tuple[tuple[str, int], ...],
+        host_cached: tuple[tuple[str, int], ...],
         prefill_iids: Collection[str] | None,
     ) -> float:
-        cold = math.fsum(batched_prefill_seconds(p, length) for p in profiles) / len(profiles)
-        tokens = dict(cached)
+        gpu_tokens = dict(cached)
+        host_tokens = dict(host_cached)
+        if profiles_homogeneous(profiles):
+            cold = batched_prefill_seconds(profiles[0], length)
+            warm = (
+                batched_prefill_seconds(
+                    p, length, gpu_tokens.get(p.iid, 0), host_tokens.get(p.iid, 0)
+                )
+                for p in profiles
+                if (prefill_iids is None or p.iid in prefill_iids)
+                and warm_prefill_time(
+                    p, length, gpu_tokens.get(p.iid, 0), host_tokens.get(p.iid, 0)
+                )
+                is not None
+            )
+            return min((cold, *warm))
+        times = [batched_prefill_seconds(p, length) for p in profiles]
+        if any(t <= 0.0 for t in times):
+            return 0.0
+        cold = len(profiles) / math.fsum(1.0 / t for t in times)
         warm = (
-            batched_prefill_seconds(p, length, tokens[p.iid])
-            for p in profiles
+            cold
+            * (
+                batched_prefill_seconds(
+                    p, length, gpu_tokens.get(p.iid, 0), host_tokens.get(p.iid, 0)
+                )
+                / t_cold
+            )
+            for p, t_cold in zip(profiles, times, strict=True)
             if (prefill_iids is None or p.iid in prefill_iids)
-            and warm_prefill_time(p, length, tokens.get(p.iid, 0)) is not None
+            and warm_prefill_time(p, length, gpu_tokens.get(p.iid, 0), host_tokens.get(p.iid, 0))
+            is not None
         )
         return min((cold, *warm))
 

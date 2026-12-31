@@ -233,7 +233,11 @@ PAGES: tuple[Page, ...] = (
             ROOT_PARSER,
             only=("config", "completion", "card", "observe", "doctor", "diagnostics"),
             rules=(
-                ("", "`narwhal` accepts `--format` and `--color` before or after the subcommand."),
+                (
+                    "",
+                    "`narwhal` accepts `--format`, `--color`, and `--theme` before or after the "
+                    "subcommand.",
+                ),
                 (
                     "config inspect",
                     "`--model` applies to SSH and Kubernetes `NarwhalFleet` YAML manifests only.",
@@ -243,6 +247,12 @@ PAGES: tuple[Page, ...] = (
                     "Both files must have the same kind: router fleet JSON or `NarwhalFleet` "
                     "YAML. Mismatched kinds exit with status 2. Secret values and references "
                     "print as `[REDACTED]`.",
+                ),
+                (
+                    "completion",
+                    "`--shell`, `--path`, and `--dry-run` apply to `narwhal completion install` "
+                    "only. `install` writes to `--path` or the default user completion directory "
+                    "and refuses symbolic links.",
                 ),
                 (
                     "diagnostics collect",
@@ -273,7 +283,8 @@ PAGES: tuple[Page, ...] = (
                     ),
                     (
                         "`narwhal completion`",
-                        "Print shell completion scripts for bash, zsh, or fish.",
+                        "Print or install shell completion scripts for bash, zsh, fish, or "
+                        "PowerShell.",
                         "[`narwhal completion`](#narwhal-completion)",
                     ),
                     (
@@ -283,8 +294,9 @@ PAGES: tuple[Page, ...] = (
                     ),
                     (
                         "`narwhal observe`",
-                        "Start the monitoring stack and write Prometheus target files.",
-                        _links("narwhal observe", "up", "targets"),
+                        "Start, inspect, or stop the monitoring stack and write Prometheus "
+                        "target files.",
+                        _links("narwhal observe", "up", "status", "down", "targets"),
                     ),
                     (
                         "`narwhal journal`",
@@ -324,8 +336,8 @@ PAGES: tuple[Page, ...] = (
                     ),
                     (
                         "`narwhal fleet`",
-                        "Inspect, explain, query, stream logs, watch, drain, readmit, join, "
-                        "remove, restart, and reset a deployed fleet.",
+                        "Inspect, explain, query, stream logs, watch, open the console, or manage "
+                        "placement and membership.",
                         "[`narwhal fleet`](fleet.md)",
                     ),
                     (
@@ -355,22 +367,36 @@ PAGES: tuple[Page, ...] = (
             rules=(
                 (
                     "init",
+                    "With no options on an interactive terminal, `init` opens an in-place "
+                    "setup stepper across `local`, `ssh`, and `kubernetes`.\n\n"
                     "With `--target ssh`:\n\n"
                     + _list(
-                        "With no options on an interactive terminal, `init` opens a guided setup "
-                        "wizard.",
                         "`init` needs `--hosts`, `--known-hosts` and `--model`, and rejects "
-                        "`--run`, `--template`, `--engine-count`, `--port-base` and "
-                        "`--accelerator`.",
+                        "`--run`, `--template`, `--engine-count`, `--port-base`, "
+                        "`--accelerator`, `--namespace`, `--model-claim`, `--engines` and "
+                        "`--force`.",
                         "`--known-hosts` is an existing file.",
-                        "`--out` and its secrets file must not exist, and their directory must "
-                        "exist.",
+                        "`--out` (or `--fleet`) and its secrets file must not exist, and their "
+                        "directory must exist.",
                         "`--name` contains lowercase letters, digits, `.`, `_` or `-`, starts "
                         "with a letter or digit and has at most 63 characters.",
                         "`--router-pair` needs three or more hosts.",
                         "`--skip-signature-check` needs `--release-manifest`.",
                         "The variable in `--model-token-env` is set and not empty.",
                         "`--gpus-per-engine` is at least 1.",
+                    )
+                    + "\n\nWith `--target kubernetes`:\n\n"
+                    + _list(
+                        "`init` accepts `--fleet` (or `--out`), `--namespace` (or `--name`), "
+                        "`--model`, `--model-claim`, `--engines`, `--gpus-per-engine`, "
+                        "`--backend`, `--transport`, `--release`, `--release-manifest`, "
+                        "`--skip-signature-check` and `--force`, and rejects SSH-only and "
+                        "local-only options.",
+                        "`--fleet` must not exist unless `--force` is set, and its directory "
+                        "must exist.",
+                        "`--namespace` and `--model-claim` are valid Kubernetes names.",
+                        "`--engines` is from 1 to 64, and `--gpus-per-engine` is at least 1.",
+                        "`--skip-signature-check` needs `--release-manifest`.",
                     )
                     + "\n\nWith `--target local`:\n\n"
                     + _list(
@@ -439,6 +465,8 @@ PAGES: tuple[Page, ...] = (
                         "`--concurrency` applies with `--target ssh` only and is at least 1.",
                         "`--timeout` applies with `--target kubernetes` only and is positive.",
                         "`--delete` applies with `--target kubernetes` and `--target local`.",
+                        "On an interactive terminal, `--delete` prompts for confirmation unless "
+                        "`--yes` or `--format json` is set.",
                         "With `--target local`, `--delete` refuses a run directory whose fleet "
                         "file is not a local fleet. It also refuses a run directory with no "
                         "started fleet that contains a file `init` did not write.",
@@ -447,11 +475,12 @@ PAGES: tuple[Page, ...] = (
                 (
                     "roll",
                     _list(
-                        SSH_ONLY.format(name="roll"),
-                        "Requires the fleet file and a run record with `discover`, `images`, "
-                        "`roles`, `fleet-limits`, and `router-start` passed.",
+                        "`roll` applies to SSH hosts and Kubernetes (`--target kubernetes`).",
+                        "On SSH hosts, `roll` requires the fleet file and a run record with "
+                        "`discover`, `images`, `roles`, `fleet-limits`, and `router-start` passed.",
                         "`--deadline` is positive and at most 86400, `--timeout` is positive, "
-                        "and `--stop-after` is at least 2.",
+                        "and `--stop-after` is at least 2 (SSH hosts only).",
+                        "`--allow-outage` applies to single-router SSH release upgrades only.",
                     ),
                 ),
                 (
@@ -522,9 +551,10 @@ PAGES: tuple[Page, ...] = (
                 "across targets. `--target` selects the target of each of these subcommands: "
                 "`ssh`, `kubernetes` or `local`. When omitted, Narwhal infers the target from "
                 "explicit inputs or a single workspace manifest, and defaults to `ssh`. `init` "
-                "accepts `ssh` and `local`, and `tunnel` accepts `ssh` and `kubernetes`.",
-                "The remaining subcommands apply to SSH hosts only, except `tunnel` which also "
-                "supports `--target kubernetes`:",
+                "accepts `ssh`, `kubernetes` and `local`, and `roll` and `tunnel` accept `ssh` "
+                "and `kubernetes`.",
+                "The remaining subcommands apply to SSH hosts only, except `roll` and `tunnel` "
+                "which also support `--target kubernetes`:",
                 _table(
                     ("Subcommand", "Purpose"),
                     (
@@ -551,7 +581,8 @@ PAGES: tuple[Page, ...] = (
                     ),
                     (
                         _links("narwhal deploy", "roll"),
-                        "Update a running fleet to `spec.engines.image` one engine at a time.",
+                        "Update a running fleet across `spec.engines.image` or `spec.release` "
+                        "changes while serving.",
                     ),
                     (
                         _links("narwhal deploy", "shell"),
@@ -592,9 +623,11 @@ PAGES: tuple[Page, ...] = (
                     "The target rules of `status` apply. Pass either `ENGINE` or `--wave`, not "
                     "both. `--deadline` is positive and at most 86400. `--timeout` is "
                     "positive.\n\n"
-                    "With `ENGINE`, `drain` takes one engine out of placement. With `--wave`, it "
-                    "prints an HTTP 503 warning on stderr and drains every member as one "
-                    "whole-wave restart. `drain` prints `drain <engine> at <router>: <outcome>` "
+                    "With `ENGINE`, `drain` takes one engine out of placement. With `--wave`, "
+                    "an interactive terminal prompts for confirmation unless `--yes` or "
+                    "`--format json` is set. `drain` then prints an HTTP 503 warning on stderr "
+                    "and drains every member as one whole-wave restart. `drain` prints "
+                    "`drain <engine> at <router>: <outcome>` "
                     "for each target, adding the router's reason when the outcome is not "
                     "`ok`. When `drain` fails before finding the primary router, it omits "
                     "` at <router>`.\n\n" + DRAIN_OUTCOMES,
@@ -626,7 +659,9 @@ PAGES: tuple[Page, ...] = (
                     "remove",
                     "The target rules of `status` apply. `--deadline` is positive and at most "
                     "86400. `--timeout` is positive.\n\n"
-                    "`remove` sends `DELETE /narwhal/engines/<engine>` and prints "
+                    "`remove` prompts for confirmation on an interactive terminal unless `--yes` "
+                    "or `--format json` is set. It sends `DELETE /narwhal/engines/<engine>` and "
+                    "prints "
                     "`remove <engine> at <router>: <outcome>`. Without `--wait`, `remove` "
                     "prints `ok (leaving)` when the router returns HTTP 202. Once the engine "
                     "leaves, `remove` prints the step to stop its process and sidecar. When "
@@ -648,7 +683,9 @@ PAGES: tuple[Page, ...] = (
                     "With `--role`, `restart` runs `stop`, `start`, and `verify` for `router` or "
                     "`standby-router` (`router-0` or `router-1` on Kubernetes). It refuses when "
                     "the peer in a pair is not ready, and requires `--allow-outage` for a single "
-                    "router. When a step fails, `restart` exits with status 4 and prints "
+                    "router. On an interactive terminal, `--allow-outage` prompts for "
+                    "confirmation unless `--yes` or `--format json` is set. When a step fails, "
+                    "`restart` exits with status 4 and prints "
                     "`Continue with: <command>`.\n\n" + RESTART_OUTCOMES,
                 ),
                 (
@@ -679,8 +716,17 @@ PAGES: tuple[Page, ...] = (
                 (
                     "ask",
                     FLEET_TARGETS.format(name="ask")
-                    + " Needs a prompt or `--repeat`. `--repeat`, `--concurrency`, and "
-                    "`--max-tokens` are positive.",
+                    + " Without `PROMPT` or `--repeat` on an interactive terminal (when "
+                    "`--format` is `text`), `ask` opens an interactive multi-turn chat REPL. "
+                    "Non-interactive runs and `--format json` require `PROMPT` or `--repeat`. "
+                    "`--repeat`, `--concurrency`, and `--max-tokens` are positive.",
+                ),
+                (
+                    "console",
+                    FLEET_TARGETS.format(name="console")
+                    + " `console` opens a tabbed terminal view with Watch, Explain, Logs, "
+                    "Journal, and Ask over one shared connection. `console` rejects `--format "
+                    "json`. `--interval`, `--tail`, `--max-tokens`, and `--timeout` are positive.",
                 ),
             ),
         ),
@@ -688,7 +734,7 @@ PAGES: tuple[Page, ...] = (
         intro="\n\n".join(
             (
                 "`narwhal fleet` inspects a deployed fleet and manages placement or membership. "
-                "Its eleven commands are "
+                "Its twelve commands are "
                 + _links(
                     "narwhal fleet",
                     "status",
@@ -701,9 +747,10 @@ PAGES: tuple[Page, ...] = (
                     "watch",
                     "explain",
                     "logs",
+                    "ask",
                 )
                 + ", and "
-                + _links("narwhal fleet", "ask")
+                + _links("narwhal fleet", "console")
                 + ". For procedures, see [Checking fleet state](../../operate/state.md), "
                 "[Draining and readmitting](../../operate/drain.md), "
                 "[Restarting](../../operate/restart-engines.md), and "
@@ -727,8 +774,10 @@ PAGES: tuple[Page, ...] = (
             rules=(
                 (
                     "ask",
-                    "`ask` needs a prompt or `--repeat`. `--repeat`, `--concurrency` and "
-                    "`--max-tokens` are positive.",
+                    "Without `PROMPT` or `--repeat` on an interactive terminal (when `--format` "
+                    "is `text`), `ask` opens an interactive multi-turn chat REPL. "
+                    "Non-interactive runs and `--format json` require `PROMPT` or `--repeat`. "
+                    "`--repeat`, `--concurrency` and `--max-tokens` are positive.",
                 ),
                 ("watch", "`--interval` is positive."),
                 (
@@ -840,18 +889,23 @@ PAGES: tuple[Page, ...] = (
                 (
                     "",
                     _list(
-                        "`--engines` and `--max-engines` are from 2 to 64.",
+                        "`--engines`, `--min-engines` and `--max-engines` are from 2 to 64.",
                         "`--ttft-s`, `--tpot-s` and `--rate-scale` are finite and positive. "
-                        "`--router-overhead-s` is finite and zero or greater.",
+                        "`--router-overhead-s` and `--boot-latency-s` are finite and zero or "
+                        "greater.",
                         "`--gpu-hour-usd` is finite and positive when set.",
                         "`--target-attainment` is above 0 and at most 1.",
                         "`--trace` names an existing file when set.",
                         "`--compare`, `--find-min-engines` and `--cliff` exclude each other.",
+                        "With `--strategy elastic`, `--min-engines` cannot exceed `--engines` "
+                        "and `--max-engines` must be at least `--engines`. `--strategy elastic` "
+                        "rejects `--compare`, `--find-min-engines`, and `--cliff`.",
                         "`--fleet-out` must not exist and rejects `--compare` and `--cliff`. "
                         "`--html-out` rejects `--compare`, `--find-min-engines` and `--cliff`.",
                         "`--list-cards`, `--no-interactive`, `--format json`, "
-                        "`--find-min-engines`, `--cliff`, `--compare`, `--html-out` and "
-                        "`--fleet-out` run without starting the interactive studio.",
+                        "`--strategy elastic`, `--find-min-engines`, `--cliff`, `--compare`, "
+                        "`--html-out` and `--fleet-out` run without starting the interactive "
+                        "studio.",
                     ),
                 ),
             ),

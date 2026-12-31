@@ -17,8 +17,16 @@ EXAMPLE = Path(__file__).parents[2] / "config" / "fleet.example.json"
 
 SECTIONS = [
     *["", "slo", "controller", "controller.thresholds", "controller.reactive", "serving"],
-    *["engine", "recovery", "recovery.health", "profiles", "hardware", "engine_contract"],
-    *["engines.0", "engines.0.shared_device"],
+    *[
+        "engine",
+        "recovery",
+        "recovery.health",
+        "profiles",
+        "hardware",
+        "engine_contract",
+        "autoscaling",
+    ],
+    *["engines.0", "engines.0.shared_device", "engines.0.hardware"],
 ]
 OPTIONAL = [section for section in SECTIONS if section not in ("", "slo", "engines.0")]
 
@@ -131,6 +139,7 @@ def test_load_reports_every_layout_and_type_problem_in_one_error(fleet_with):
         ("controller.advisory", 1),
         ("engines.0.pin", "true"),
         ("engine_contract.enforce_handshake_compat", 1),
+        ("engine_contract.speculative_cache_compatible", 1),
         ("controller.thresholds.sustained_intervals", True),
         ("serving.max_connections", "64"),
         ("hardware.tensor_parallel", 2.0),
@@ -139,6 +148,10 @@ def test_load_reports_every_layout_and_type_problem_in_one_error(fleet_with):
         ("model", 1),
         ("engines.0.iid", 1),
         ("engines.0.role", "both"),
+        ("engines.0.node", 1),
+        ("engines.0.node", "worker 1"),
+        ("engines.0.node", " worker-1"),
+        ("engines.0.node", "worker-1\n"),
     ],
 )
 def test_load_rejects_a_value_it_cannot_read(complete_fleet, fleet_with, field, value):

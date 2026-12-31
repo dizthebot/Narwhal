@@ -367,14 +367,35 @@ def model_facts(model_dir: str) -> dict:
             return any(custom_code(item) for item in value)
         return False
 
-    return {
+    text_model = model.get("text_config", model)
+    if not isinstance(text_model, dict):
+        text_model = model
+
+    def positive_int(*names: str) -> object:
+        for name in names:
+            raw = text_model.get(name)
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+                return raw
+        return None
+
+    kv_heads = positive_int("num_key_value_heads", "num_attention_heads", "n_head")
+    facts = {
         "model_sha256": hashlib.sha256(model_bytes).hexdigest(),
         "requires_trust_remote_code": custom_code(model) or custom_code(tokenizer),
         "conv_state_layers": conv_state_layers(model),
         "multimodal": any(key in model for key in ("vision_config", "audio_config")),
         "model_dtype": checkpoint_dtype(model),
         "max_model_len": model_context_length(model),
+        **({"kv_heads": kv_heads} if kv_heads is not None else {}),
     }
+    if kv_heads is not None:
+        facts["num_key_value_heads"] = kv_heads
+    routed_experts = positive_int(
+        "num_routed_experts", "n_routed_experts", "num_local_experts", "num_experts"
+    )
+    if routed_experts is not None:
+        facts["num_routed_experts"] = routed_experts
+    return facts
 
 
 def image_environment(variables: list, allowed: tuple, skipped: set) -> dict:
@@ -667,8 +688,15 @@ def build(
             record["gpu_visibility_env"] != "CUDA_VISIBLE_DEVICES"
             or len(record["gpu_ids"]) != 1
             or record["tensor_parallel_size"] != 1
+            or record.get("data_parallel_size", 1) != 1
+            or record.get("expert_parallel", False)
+            or record.get("dwdp", False)
+            or record.get("dcp_size", 1) != 1
         ):
-            raise ValueError(f"{role}: shared allocation requires one CUDA GPU and TP=1")
+            raise ValueError(
+                f"{role}: shared allocation requires one CUDA GPU, TP=1, and default parallel "
+                "settings"
+            )
         check_shared_memory(engine, role, args, shared["gpu_memory_utilization"])
     plan = {
         "role": role,

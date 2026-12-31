@@ -17,9 +17,9 @@ narwhal deploy run
 narwhal deploy status
 ```
 
-`init` writes the fleet file `narwhal-fleet.yaml`. `plan` checks the inputs and prints whether `run` would run or skip each stage. `run` runs the stages. `status` prints the state of each stage and whether each started process still runs. `down` stops what the run started. `logs` streams deployment and role logs across targets. `--target` selects the target of each of these subcommands: `ssh`, `kubernetes` or `local`. When omitted, Narwhal infers the target from explicit inputs or a single workspace manifest, and defaults to `ssh`. `init` accepts `ssh` and `local`, and `tunnel` accepts `ssh` and `kubernetes`.
+`init` writes the fleet file `narwhal-fleet.yaml`. `plan` checks the inputs and prints whether `run` would run or skip each stage. `run` runs the stages. `status` prints the state of each stage and whether each started process still runs. `down` stops what the run started. `logs` streams deployment and role logs across targets. `--target` selects the target of each of these subcommands: `ssh`, `kubernetes` or `local`. When omitted, Narwhal infers the target from explicit inputs or a single workspace manifest, and defaults to `ssh`. `init` accepts `ssh`, `kubernetes` and `local`, and `roll` and `tunnel` accept `ssh` and `kubernetes`.
 
-The remaining subcommands apply to SSH hosts only, except `tunnel` which also supports `--target kubernetes`:
+The remaining subcommands apply to SSH hosts only, except `roll` and `tunnel` which also support `--target kubernetes`:
 
 | Subcommand | Purpose |
 | --- | --- |
@@ -28,7 +28,7 @@ The remaining subcommands apply to SSH hosts only, except `tunnel` which also su
 | [`discover`](#narwhal-deploy-discover) | Inspect GPUs, engine image, and checkpoint across all hosts. |
 | [`fabric`](#narwhal-deploy-fabric) | Size the KV budget of each cache group and qualify the edges between engine hosts. |
 | [`logs`](#narwhal-deploy-logs) | Stream redacted stage or role logs across local, SSH, and Kubernetes targets. |
-| [`roll`](#narwhal-deploy-roll) | Update a running fleet to `spec.engines.image` one engine at a time. |
+| [`roll`](#narwhal-deploy-roll) | Update a running fleet across `spec.engines.image` or `spec.release` changes while serving. |
 | [`shell`](#narwhal-deploy-shell) | Open an interactive shell on the host of a role. |
 | [`transfer-measure`](#narwhal-deploy-transfer-measure) | Measure the KV handoffs of the engines whose backend sizes its fabric budget from them. |
 | [`tunnel`](#narwhal-deploy-tunnel) | Forward workstation loopback ports to SSH hosts or Kubernetes services. |
@@ -37,10 +37,11 @@ For the tasks, see [Deploying to SSH hosts](../../deploy/ssh.md), [Deploying to 
 
 ## `narwhal deploy init`
 
-Write a NarwhalFleet file for SSH hosts or for this workstation.
+Write a NarwhalFleet file for SSH hosts, Kubernetes, or this workstation.
 
 ```text
-narwhal deploy init [-h] [--format {text,json}] [--target {ssh,local}] [--out OUT]
+narwhal deploy init [-h] [--format {text,json}] [--target {ssh,kubernetes,local}] [--out OUT]
+                    [--fleet FILE] [--namespace NAME] [--model-claim CLAIM] [--engines N] [--force]
                     [--release VERSION | --release-manifest FILE] [--skip-signature-check]
                     [--name NAME] [--router-pair] [--model-token-env NAME] [--gpus-per-engine N]
                     [--interface NAME] [--run RUN] [--template NAME] [--engine-count N]
@@ -52,15 +53,20 @@ narwhal deploy init [-h] [--format {text,json}] [--target {ssh,local}] [--out OU
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--format` | `text` or `json` | `text` | Output format. `json` writes one result document to stdout and sends other output to stderr. |
-| `--target` | `ssh` or `local` | `ssh` | Deployment target: `ssh` for SSH hosts, or `local` for this workstation. |
-| `--out` | path | | NarwhalFleet output path for `--target ssh` (default: narwhal-fleet.yaml). init writes a companion -secrets file beside it and refuses to overwrite existing files. |
-| `--release` | string | installed version | Narwhal version whose release manifest init fetches from GitHub over HTTPS for `--target ssh`. The version must match the installed Narwhal version. |
-| `--release-manifest` | path | | Local narwhal-release-manifest.json file for `--target ssh`. cosign checks its signature against FILE.sigstore.json beside the file. |
-| `--skip-signature-check` | flag | | Skip the cosign signature check on `--release-manifest` for `--target ssh` and print a warning. |
+| `--target` | `ssh`, `kubernetes` or `local` | `ssh` | Deployment target: `ssh`, `kubernetes`, or `local`. |
+| `--out` | path | narwhal-fleet.yaml | Output path for the NarwhalFleet manifest on `--target ssh` or `--target kubernetes`, with a companion -secrets file on SSH hosts. |
+| `--fleet` | path | narwhal-fleet.yaml | Output path alias for `--out` on `--target kubernetes` or `--target ssh`. |
+| `--namespace` | string | narwhal | Cluster namespace in metadata.namespace for `--target kubernetes`. |
+| `--model-claim` | string | models | Claim name for the PersistentVolumeClaim in spec.engines.modelVolume on `--target kubernetes`. |
+| `--engines` | integer | | Number of engine nodes from 1 to 64 in spec.engines.nodeCount for `--target kubernetes`. |
+| `--force` | flag | | Overwrite an existing NarwhalFleet output file on `--target kubernetes`. |
+| `--release` | string | installed version | Narwhal version whose release manifest init fetches from GitHub over HTTPS for `--target ssh` or `--target kubernetes`. The version must match the installed Narwhal version. |
+| `--release-manifest` | path | | Local narwhal-release-manifest.json file for `--target ssh` or `--target kubernetes`. cosign checks its signature against FILE.sigstore.json beside the file. |
+| `--skip-signature-check` | flag | | Skip the cosign signature check on `--release-manifest` for `--target ssh` or `--target kubernetes` and print a warning. |
 | `--name` | string | | Fleet name for `--target ssh`, saved as spec.ssh.monitoring.fleetName (default: first-fleet). This name sets the metric fleet label and the run-directory name. |
 | `--router-pair` | flag | | Add a standby router, HAProxy, and the lease witness (requires 3 or more hosts). Places HAProxy and the witness on the first host in `--hosts` without GPUs, or on the third host when every host has GPUs (for `--target ssh`). |
 | `--model-token-env` | string | | Workstation environment variable holding the token for a private hf:// or s3:// source on `--target ssh`. Fetches with this token and saves it as modelToken in the secrets file. |
-| `--gpus-per-engine` | integer | two on one host, or one per host | GPUs per engine in spec.engines.nodes for `--target ssh` (N must divide each host's GPU count evenly). Each host runs as many engines as its GPUs allow. |
+| `--gpus-per-engine` | integer | two engines on one host, or one per host | GPU count in spec.engines.nodes (`--target ssh`) or spec.engines.gpusPerEngine (`--target kubernetes`). On SSH hosts, N divides each host's GPUs evenly. |
 | `--interface` | string | default-route interface | Network interface for spec.engines.fabricInterface on `--target ssh`, omitted for ucx_tcp bridges. |
 | `--run` | path | runs/dev | Run directory where init writes fleet.yaml and downloads for `--target local`. |
 | `--template` | string | direct-ernie45-03b-v1.json | Installed dev-template name or template file path for `--target local`. |
@@ -70,22 +76,31 @@ narwhal deploy init [-h] [--format {text,json}] [--target {ssh,local}] [--out OU
 | `--hosts` | string, repeatable | | SSH destination for each engine host on `--target ssh`, such as deploy@host-a. Repeat `--hosts` or separate hosts with commas. |
 | `--known-hosts` | string | | Known-hosts file containing each host's pinned SSH key in spec.ssh.knownHosts for `--target ssh`. |
 | `--jump` | string | | SSH jump host in spec.ssh.jump used to reach fleet hosts on `--target ssh`. |
-| `--model` | string | | Shared absolute checkpoint path on every SSH engine host, or an hf://OWNER/NAME or s3://BUCKET/PREFIX source. For `--target local`, local GGUF or checkpoint path matching the template checksums in spec.local.model. |
+| `--model` | string | | Checkpoint path or hf:// or s3:// source (`--target ssh`), model name or source (`--target kubernetes`), or local checkpoint matching template checksums (`--target local`). |
 | `--engine-key` | flag | | Generate an engine API key in the secrets file for `--target ssh`. |
-| `--backend` | string | backend from the launch policy | Engine backend in `NARWHAL_ENGINE_BACKEND` for `--target ssh`. |
-| `--transport` | `ucx_tcp` or `ucx_rdma` | | KV-handoff transport in `NARWHAL_TRANSFER_TRANSPORT` for `--target ssh`. With `ucx_tcp`, init caps context at 8192 tokens unless one NVLink host runs all engines. By default discover selects `ucx_rdma` across hosts that each have an HCA, or `ucx_tcp` otherwise. |
+| `--backend` | string | backend from the launch policy | Engine backend in `NARWHAL_ENGINE_BACKEND` for `--target ssh` or `--target kubernetes`. |
+| `--transport` | `ucx_tcp` or `ucx_rdma` | | KV-handoff transport in `NARWHAL_TRANSFER_TRANSPORT` for `--target ssh` or `--target kubernetes`. With `ucx_tcp` on SSH hosts, init caps context at 8192 tokens unless one NVLink host runs all engines. By default discover selects `ucx_rdma` across hosts with an HCA, or `ucx_tcp` otherwise. |
+
+With no options on an interactive terminal, `init` opens an in-place setup stepper across `local`, `ssh`, and `kubernetes`.
 
 With `--target ssh`:
 
-- With no options on an interactive terminal, `init` opens a guided setup wizard.
-- `init` needs `--hosts`, `--known-hosts` and `--model`, and rejects `--run`, `--template`, `--engine-count`, `--port-base` and `--accelerator`.
+- `init` needs `--hosts`, `--known-hosts` and `--model`, and rejects `--run`, `--template`, `--engine-count`, `--port-base`, `--accelerator`, `--namespace`, `--model-claim`, `--engines` and `--force`.
 - `--known-hosts` is an existing file.
-- `--out` and its secrets file must not exist, and their directory must exist.
+- `--out` (or `--fleet`) and its secrets file must not exist, and their directory must exist.
 - `--name` contains lowercase letters, digits, `.`, `_` or `-`, starts with a letter or digit and has at most 63 characters.
 - `--router-pair` needs three or more hosts.
 - `--skip-signature-check` needs `--release-manifest`.
 - The variable in `--model-token-env` is set and not empty.
 - `--gpus-per-engine` is at least 1.
+
+With `--target kubernetes`:
+
+- `init` accepts `--fleet` (or `--out`), `--namespace` (or `--name`), `--model`, `--model-claim`, `--engines`, `--gpus-per-engine`, `--backend`, `--transport`, `--release`, `--release-manifest`, `--skip-signature-check` and `--force`, and rejects SSH-only and local-only options.
+- `--fleet` must not exist unless `--force` is set, and its directory must exist.
+- `--namespace` and `--model-claim` are valid Kubernetes names.
+- `--engines` is from 1 to 64, and `--gpus-per-engine` is at least 1.
+- `--skip-signature-check` needs `--release-manifest`.
 
 With `--target local`:
 
@@ -210,7 +225,7 @@ Stop the monitoring stack, load balancer, routers, sidecars and engines that the
 ```text
 narwhal deploy down [-h] [--format {text,json}] [--fleet FILE] [--namespace NAME] [--run RUN]
                     [--target {ssh,kubernetes,local}] [--timeout SECONDS] [--concurrency N]
-                    [--delete]
+                    [--delete] [--yes]
 ```
 
 | Option | Type | Default | Description |
@@ -223,36 +238,44 @@ narwhal deploy down [-h] [--format {text,json}] [--fleet FILE] [--namespace NAME
 | `--timeout` | float | 900 | Time limit in seconds while down waits for the fleet to stop on `--target kubernetes`. |
 | `--concurrency` | integer | 8 | Maximum processes of one kind that down stops in parallel on SSH hosts. |
 | `--delete` | flag | | Delete the NarwhalFleet resource on `--target kubernetes`, or delete the run directory, downloads, and logs on `--target local`. |
+| `--yes`, `-y` | flag | | Skip interactive confirmation prompts for traffic-impacting actions. |
 
 - The rules of `status` apply.
 - `--concurrency` applies with `--target ssh` only and is at least 1.
 - `--timeout` applies with `--target kubernetes` only and is positive.
 - `--delete` applies with `--target kubernetes` and `--target local`.
+- On an interactive terminal, `--delete` prompts for confirmation unless `--yes` or `--format json` is set.
 - With `--target local`, `--delete` refuses a run directory whose fleet file is not a local fleet. It also refuses a run directory with no started fleet that contains a file `init` did not write.
 
 ## `narwhal deploy roll`
 
-Upgrade a running SSH fleet to spec.engines.image one engine at a time while traffic continues.
+Upgrade a running SSH or Kubernetes fleet across spec.engines.image or spec.release changes while serving.
 
 ```text
 narwhal deploy roll [-h] [--format {text,json}] [--fleet FILE] [--run RUN]
                     [--target {ssh,kubernetes,local}] [--deadline SECONDS] [--timeout SECONDS]
-                    [--stop-after N]
+                    [--stop-after N] [--allow-outage] [--release VERSION | --release-manifest FILE]
+                    [--skip-signature-check]
 ```
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--format` | `text` or `json` | `text` | Output format. `json` writes one result document to stdout and sends other output to stderr. |
 | `--fleet` | path | narwhal-fleet.yaml | Fleet file, a NarwhalFleet manifest in YAML. |
-| `--run` | path | .narwhal/runs/NAME from spec.ssh.monitoring.fleetName | Run directory for the deployment. |
+| `--run` | path | .narwhal/runs/NAME from spec.ssh.monitoring.fleetName or metadata.namespace | Run directory for the deployment. |
 | `--target` | `ssh`, `kubernetes` or `local` | workspace target, or `ssh` | Deployment target: `ssh`, `kubernetes`, or `local`. |
 | `--deadline` | float | 300 | Drain deadline in seconds per engine or calibration peer. |
-| `--timeout` | float | 600 | Timeout in seconds for each router request or drain wait. |
+| `--timeout` | float | 600 | Timeout in seconds for each router request, drain wait, or Kubernetes reconciliation follow. |
 | `--stop-after` | integer | | Number of engines to upgrade before pausing without promotion, at least 2. |
+| `--allow-outage` | flag | | Accept the serving outage when upgrading the sole router of a single-router SSH fleet. |
+| `--release` | string | spec.release.version | Narwhal version whose release manifest to fetch from GitHub over HTTPS, matching spec.release.version. |
+| `--release-manifest` | path | | Local narwhal-release-manifest.json file matching spec.release.manifestSha256. On SSH hosts, cosign checks its signature against FILE.sigstore.json. |
+| `--skip-signature-check` | flag | | Skip the cosign signature check on `--release-manifest` for SSH hosts and print a warning. |
 
-- `roll` applies to SSH hosts only.
-- Requires the fleet file and a run record with `discover`, `images`, `roles`, `fleet-limits`, and `router-start` passed.
-- `--deadline` is positive and at most 86400, `--timeout` is positive, and `--stop-after` is at least 2.
+- `roll` applies to SSH hosts and Kubernetes (`--target kubernetes`).
+- On SSH hosts, `roll` requires the fleet file and a run record with `discover`, `images`, `roles`, `fleet-limits`, and `router-start` passed.
+- `--deadline` is positive and at most 86400, `--timeout` is positive, and `--stop-after` is at least 2 (SSH hosts only).
+- `--allow-outage` applies to single-router SSH release upgrades only.
 
 ## `narwhal deploy discover`
 

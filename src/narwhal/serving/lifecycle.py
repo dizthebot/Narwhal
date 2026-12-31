@@ -12,6 +12,7 @@ import httpx
 from ..runtime.standby import refusals_retried
 from ..types import Instance, Phase, Request
 from .outcomes import DEADLINE_MESSAGE, RequestExpired, failure_reason
+from .priority import classify_priority
 from .retry import transient
 
 if TYPE_CHECKING:
@@ -21,6 +22,8 @@ if TYPE_CHECKING:
 T = TypeVar("T")
 
 QUEUE_STAGES = ("admission", "prefill", "decode")
+CONTROL_HEADER = "X-Narwhal-Control-Token"
+CONTROL_HEADER_LOWER = "x-narwhal-control-token"
 
 
 class RequestLifecycle:
@@ -33,12 +36,14 @@ class RequestLifecycle:
         arrived: float,
         *,
         client_rid: str | None = None,
+        control_authenticated: bool = False,
     ) -> None:
         self.router = router
         self.request = request
         self.rid = request.rid
         self.arrived = arrived
         self.client_rid = client_rid
+        self.control_authenticated = control_authenticated
         self.admitted = False
         self.deadline = arrived + router.cfg.request_timeout_s
         self.ingress_timer: asyncio.Timeout | None = None
@@ -72,30 +77,57 @@ class RequestLifecycle:
         self.input_estimate: int | None = None
         self.input_source = "estimate"
         self.engine_prompt_tokens: int | None = None
+        self.engine_cached_tokens: int | None = None
         self.demand_pending = False
+        self.p01_demand_pending = False
         self.demand_observation: ArrivalObservation | None = None
         self.decode_tokens_observed = 0
         self.upstream_seconds = {"prefill": 0.0, "decode": 0.0}
         self.counted = False
+        self.pending_preempt_reason: str | None = None
+        self.preempted_reason: str | None = None
+        self.auth_headers: dict[str, str] = {}
 
     @classmethod
     def offered(
-        cls, router: NarwhalRouter, headers: dict[str, str], *, arrived: float | None = None
+        cls,
+        router: NarwhalRouter,
+        headers: dict[str, str],
+        *,
+        arrived: float | None = None,
+        control_authenticated: bool = False,
     ) -> RequestLifecycle:
         """Create a lifecycle record for an arriving request and count offered demand."""
         seen = router._clock() if arrived is None else arrived
-        request = Request(str(uuid.uuid4()), input_len=0, arrived_at=seen)
+        request = Request(
+            str(uuid.uuid4()),
+            input_len=0,
+            arrived_at=seen,
+            priority=classify_priority(headers, router.cfg.serving),
+        )
         state = cls(
             router,
             request,
             seen,
             client_rid=headers.get("x-request-id"),
+            control_authenticated=control_authenticated,
         )
+        priority_header = router.cfg.serving.priority_header.lower()
+        state.auth_headers = {
+            k: v
+            for k, v in headers.items()
+            if k.lower() != CONTROL_HEADER_LOWER
+            and (k.lower() == "authorization" or (priority_header and k.lower() == priority_header))
+        }
         if not refusals_retried(router):
             state.counted = True
             router.offered += 1
-        router.controller.demand.unsized_pending += 1
+        demand = router.controller.demand
+        demand.unsized_pending += 1
         state.demand_pending = True
+        if demand.track_p01 and request.priority != "P2":
+            demand.p01_unsized_pending += 1
+            state.p01_demand_pending = True
         return state
 
     def credit_retry_budget(self) -> None:
@@ -108,7 +140,11 @@ class RequestLifecycle:
         """Settle the unsized demand counted for the request at arrival."""
         if self.demand_pending:
             self.demand_pending = False
-            self.router.controller.demand.resolve_unsized(at=self.arrived, retain=retain_unsized)
+            p01_pending = self.p01_demand_pending
+            self.p01_demand_pending = False
+            self.router.controller.demand.resolve_unsized(
+                at=self.arrived, retain=retain_unsized, p01=p01_pending
+            )
 
     async def wait(self, operation: Callable[[], Awaitable[T]], *, engine: str | None = None) -> T:
         """Await `operation` until it finishes, the request deadline expires, or `engine` fails."""
@@ -157,7 +193,7 @@ class RequestLifecycle:
     def queue_budget_s(self) -> float:
         """Remaining queue timeout budget in seconds for admission and prefill."""
         spent = self.queue_waits.get("admission", 0.0) + self.queue_waits.get("prefill", 0.0)
-        return self.router.cfg.serving.queue_timeout_s - spent
+        return self.router.cfg.serving.queue_timeout_for(self.request.priority) - spent
 
     def waited(self, stage: str, seconds: float) -> None:
         """Add queue wait time to a stage."""
@@ -180,6 +216,8 @@ class RequestLifecycle:
             self.router.retry_attempts += 1
         self.tokens = 0
         self.reported_tokens = None
+        self.engine_prompt_tokens = None
+        self.engine_cached_tokens = None
         self.first_at = self.last_at = self.prefilled_at = None
         self.prefill_iid = self.decode_iid = self.prefill_role = None
         self.request.output_len = 0
@@ -265,6 +303,45 @@ class RequestLifecycle:
             return self.tokens
         return self.reported_tokens
 
+    def attribution(self) -> dict[str, Any]:
+        """Build the control-authenticated engine and prefix-cache summary for this request."""
+        req = self.request
+        prompt_tokens = (
+            self.engine_prompt_tokens
+            if self.engine_prompt_tokens is not None
+            else max(0, req.input_len)
+        )
+        prefill_iid = self.prefill_iid
+        placed_gpu = req.cached_tokens.get(prefill_iid, 0) if prefill_iid else 0
+        placed_host = req.host_cached_tokens.get(prefill_iid, 0) if prefill_iid else 0
+        placement = req.cache_placement
+        if isinstance(placement, dict) and (
+            prefill_iid is None or placement.get("placed_iid") == prefill_iid
+        ):
+            placed_cand = placement.get("placed_cached_tokens")
+            if type(placed_cand) is int and placed_cand > placed_gpu:
+                placed_gpu = placed_cand
+            host_cand = placement.get("placed_host_cached_tokens")
+            if type(host_cand) is int and host_cand > placed_host:
+                placed_host = host_cand
+        cached = placed_gpu + placed_host
+        if cached == 0 and self.engine_cached_tokens is not None:
+            cached = self.engine_cached_tokens
+        if prompt_tokens > 0:
+            cached = min(prompt_tokens, max(0, cached))
+            hit_rate = round(cached / prompt_tokens, 4)
+        else:
+            cached = max(0, cached)
+            hit_rate = 0.0
+        return {
+            "engines": {"prefill": prefill_iid, "decode": self.decode_iid},
+            "prefix_cache": {
+                "cached_tokens": cached,
+                "prompt_tokens": prompt_tokens,
+                "hit_rate": hit_rate,
+            },
+        }
+
     def finish(
         self,
         terminal: str,
@@ -302,6 +379,7 @@ class RequestLifecycle:
             self.outcome["cancelled"] = True
         counter = {
             "completed": "served",
+            "preempted": "preempted",
             "failed": "failed",
             "refused": "refused",
             "rejected": "rejected",
@@ -315,6 +393,7 @@ class RequestLifecycle:
             extra = {**(extra or {}), "standby_refusal": True}
         else:
             setattr(router, counter, getattr(router, counter) + 1)
+            router.priority_outcomes[req.priority][terminal] += 1
             if terminal in router.outcome_reasons:
                 reason = reason or "unclassified"
                 router.outcome_reasons[terminal][reason] += 1
@@ -329,6 +408,8 @@ class RequestLifecycle:
             router._release_seat(self.rid)
         for stage, waited in self.queue_waits.items():
             router.queue_wait[stage].observe(waited)
+            if stage == "admission":
+                router.priority_admission_wait[req.priority].observe(waited)
         prefill_s = None if self.prefilled_at is None else self.prefilled_at - self.arrived
         first_s = None if self.first_at is None else self.first_at - self.arrived
         tpot_s = (
@@ -358,7 +439,7 @@ class RequestLifecycle:
             if self.prefilled_at is not None
             else True
         )
-        if terminal not in ("cancelled", "rejected", "invalid"):
+        if terminal not in ("cancelled", "rejected", "invalid", "preempted"):
             router.scheduler.note_outcome(ttft_ok, tpot_ok)
         if ttft_ok and tpot_ok:
             router.slo_met += 1
@@ -369,6 +450,7 @@ class RequestLifecycle:
         row: dict[str, Any] = {
             "rid": self.rid,
             "client_rid": self.client_rid,
+            "priority": req.priority,
             "arrived": self.arrived,
             "input_len": req.input_len,
             "input_sized": self.sized,
@@ -413,8 +495,12 @@ class RequestLifecycle:
             "reason": reason,
             "terminal": terminal,
         }
+        if req.host_cached_tokens:
+            row["host_cached_tokens"] = dict(req.host_cached_tokens)
         if terminal == "cancelled":
             row.update(cancelled=True, cancelled_phase=self.phase)
+        elif terminal == "preempted":
+            row.update(preempted=True, outcome="preempted")
         elif terminal in ("refused", "rejected", "expired"):
             row[terminal] = True
         if extra:

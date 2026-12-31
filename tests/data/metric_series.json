@@ -111,6 +111,60 @@
       },
       "type": "counter"
     },
+    "narwhal_autoscaling_active_swing_engines": {
+      "help": "Live unpinned swing engines counted by autoscaling",
+      "series": {
+        "narwhal_autoscaling_active_swing_engines": []
+      },
+      "type": "gauge"
+    },
+    "narwhal_autoscaling_advisory": {
+      "help": "1 while autoscaling records targets without changing fleet size",
+      "series": {
+        "narwhal_autoscaling_advisory": []
+      },
+      "type": "gauge"
+    },
+    "narwhal_autoscaling_decisions": {
+      "help": "Autoscaling decisions counted by action and reason",
+      "series": {
+        "narwhal_autoscaling_decisions_total": [
+          "action",
+          "reason"
+        ]
+      },
+      "type": "counter"
+    },
+    "narwhal_autoscaling_demand_engines": {
+      "help": "Capacity-weighted P0 and P1 demand in engine equivalents by phase",
+      "series": {
+        "narwhal_autoscaling_demand_engines": [
+          "phase"
+        ]
+      },
+      "type": "gauge"
+    },
+    "narwhal_autoscaling_enabled": {
+      "help": "1 while fleet autoscaling policy evaluation is enabled",
+      "series": {
+        "narwhal_autoscaling_enabled": []
+      },
+      "type": "gauge"
+    },
+    "narwhal_autoscaling_target_swing_engines": {
+      "help": "Target unpinned swing engine count from autoscaling",
+      "series": {
+        "narwhal_autoscaling_target_swing_engines": []
+      },
+      "type": "gauge"
+    },
+    "narwhal_autoscaling_target_total_engines": {
+      "help": "Target total engine count including pinned engines",
+      "series": {
+        "narwhal_autoscaling_target_total_engines": []
+      },
+      "type": "gauge"
+    },
     "narwhal_cancelled": {
       "help": "Requests abandoned by their client before completion",
       "series": {
@@ -622,6 +676,35 @@
       },
       "type": "counter"
     },
+    "narwhal_engine_residency_blocks": {
+      "help": "Resident prefix-cache block identities tracked for each engine tier",
+      "series": {
+        "narwhal_engine_residency_blocks": [
+          "iid",
+          "tier"
+        ]
+      },
+      "type": "gauge"
+    },
+    "narwhal_engine_residency_known": {
+      "help": "1 while the router has a known prefix-cache residency view for an engine tier",
+      "series": {
+        "narwhal_engine_residency_known": [
+          "iid",
+          "tier"
+        ]
+      },
+      "type": "gauge"
+    },
+    "narwhal_engine_residency_resyncs": {
+      "help": "Full residency snapshots read from each engine sidecar",
+      "series": {
+        "narwhal_engine_residency_resyncs_total": [
+          "iid"
+        ]
+      },
+      "type": "counter"
+    },
     "narwhal_engine_seats": {
       "help": "Engine seats by phase; 0 means no seat limit",
       "series": {
@@ -924,6 +1007,53 @@
       "help": "Seconds spent below the prefill floor",
       "series": {
         "narwhal_prefill_below_floor_seconds_total": []
+      },
+      "type": "counter"
+    },
+    "narwhal_preempted": {
+      "help": "Lower-priority requests preempted to free seats for higher-priority traffic, by reason",
+      "series": {
+        "narwhal_preempted_total": [
+          "reason"
+        ]
+      },
+      "type": "counter"
+    },
+    "narwhal_priority_admission_wait_seconds": {
+      "help": "Admission queue wait per original request by priority class",
+      "series": {
+        "narwhal_priority_admission_wait_seconds_bucket": [
+          "le",
+          "priority",
+          "slo"
+        ],
+        "narwhal_priority_admission_wait_seconds_count": [
+          "priority",
+          "slo"
+        ],
+        "narwhal_priority_admission_wait_seconds_sum": [
+          "priority",
+          "slo"
+        ]
+      },
+      "type": "histogram"
+    },
+    "narwhal_priority_queued": {
+      "help": "Requests waiting in the admission queue by priority class",
+      "series": {
+        "narwhal_priority_queued": [
+          "priority"
+        ]
+      },
+      "type": "gauge"
+    },
+    "narwhal_priority_requests": {
+      "help": "Original requests by priority class and terminal outcome",
+      "series": {
+        "narwhal_priority_requests_total": [
+          "priority",
+          "terminal"
+        ]
       },
       "type": "counter"
     },

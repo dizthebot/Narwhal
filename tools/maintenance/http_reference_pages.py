@@ -125,7 +125,10 @@ COMPLETIONS = Page(
                     "Each number is finite, all text is valid Unicode, and values nest at "
                     "most 500 levels deep.",
                     "`model` is a string, `stream` is a boolean, and `n`, `best_of`, "
-                    "`max_tokens` and `max_completion_tokens` are positive 64-bit integers.",
+                    "`max_tokens`, `max_completion_tokens`, and `truncate_prompt_tokens` are "
+                    "positive 64-bit integers.",
+                    "`documents` is absent, null, or an array of objects, and `reasoning_effort` "
+                    "is absent, null, or a string.",
                     "`stream_options` is an object whose `include_usage` and "
                     "`continuous_usage_stats` fields, when set, are booleans.",
                     "`prompt` contains one prompt: a string, an array of non-negative 64-bit "
@@ -151,6 +154,8 @@ COMPLETIONS = Page(
                     '`["text"]`. With or without `stream`, `tools` is absent or null, or '
                     "an array of objects with type `function` (the type may be omitted).",
                     "The body omits fields reserved by the backend.",
+                    '`narwhal_priority`, when present, is `"P0"`, `"P1"`, or `"P2"`. The '
+                    "router strips `narwhal_priority` before forwarding requests to engines.",
                     "The backend supports the request. See "
                     "[Request limits](../backends.md#request-limits).",
                 )
@@ -181,6 +186,11 @@ COMPLETIONS = Page(
             "failed (`prefill` or `decode`) as `type`, and one of these values as `code`:\n\n"
             "- `expired`: The request deadline, `serving.request_timeout_s`, passed.\n"
             "- `failed`: The request failed for another reason, such as an engine failure.\n\n"
+            "When `P0` decode pressure preempts an active `P2` stream, the router aborts upstream "
+            'generation. It closes the stream with `finish_reason: "preempted"`, a '
+            "`narwhal_resume` object (`preempted`, `generated_tokens`, and `reason`), and "
+            "`data: [DONE]`. On non-streaming `P2` requests, the router returns HTTP 200 with "
+            '`finish_reason: "preempted"` and the same `narwhal_resume` object.\n\n'
             "Without `stream`, the router reads the decode stream and returns one JSON object "
             "with one choice, in the form of the route. A decode stream with more than one output "
             "sequence fails the request with HTTP 502. When the decode stream omits `usage`, "
@@ -238,6 +248,13 @@ COMPLETIONS = Page(
                 ),
                 (
                     "Any other predictive admission refusal",
+                    "429",
+                    "`server_overloaded_error`",
+                    "yes",
+                ),
+                (
+                    "Lower-priority request blocked by `serving.p1_max_pressure` or "
+                    "`serving.p2_max_pressure` without a free class queue slot",
                     "429",
                     "`server_overloaded_error`",
                     "yes",
@@ -507,11 +524,12 @@ CONTROL = Page(
     lead=(
         (
             "Authentication",
-            "A request to the router needs the router control token, the value of "
-            "`NARWHAL_ROUTER_TOKEN` on the router, as `Authorization: Bearer <token>`. Without it "
+            "Control requests require `Authorization: Bearer <token>` matching "
+            "`NARWHAL_ROUTER_TOKEN` on the router. Without it "
             "the router returns HTTP 401 with `WWW-Authenticate: Bearer` and an `error` object of "
             "type `unauthenticated` and code `router_token_required`. Non-read requests "
-            "(`GET`, `HEAD`, and `OPTIONS` excluded) accept bodies up to 64 KiB, returning "
+            "(`GET`, `HEAD`, and `OPTIONS` excluded) accept bodies up to 64 KiB (16 MiB on "
+            "`PUT /narwhal/engine-builds/evidence`), returning "
             "HTTP 413 for larger payloads. For token setup, see "
             "[Security model](../../concepts/security.md).\n\n"
             "`POST /v1/completions` and `POST /v1/chat/completions` accept requests without a "
@@ -614,7 +632,10 @@ CONTROL = Page(
             "the router fleet file. " + MEMBERSHIP_ERRORS + " `join` reports the checks that "
             "the engine passed and failed.",
             "An engine entry sent over HTTP cannot reference environment variables with "
-            "`${...}`.\n\n"
+            "`${...}`. In homogeneous fleets with an `engine_contract`, the router reuses the "
+            "saved fleet profile and checks a single-peer KV handoff against "
+            "`engine.first_token_timeout_s`. Before serving traffic, the router assigns an "
+            "unpinned joining engine to the bottlenecked role.\n\n"
             + table(
                 STATUS,
                 ("The engine joined", "200"),
@@ -626,6 +647,34 @@ CONTROL = Page(
                 ),
                 ("The body is not JSON, or not a valid engine entry", "422"),
                 ("The router does not control the fleet, or lost control during the join", "503"),
+            ),
+            group="Membership",
+        ),
+        Route(
+            "POST",
+            "/narwhal/engines/scale-in",
+            "Selects one eligible engine, drains its resident work, and removes it from the "
+            "fleet. " + MEMBERSHIP_ERRORS + " `scale_in` reports the selected victim, optional "
+            "replacement flip, drain horizon, and cache eviction cost.",
+            "The router ranks unpinned prefill engines ahead of decode engines by drain horizon "
+            "and unbacked cache blocks. When prefill count equals `controller.min_prefill`, the "
+            "router flips an eligible decode engine to prefill before draining the victim.\n\n"
+            + table(
+                STATUS,
+                ("The selected engine left the membership immediately", "200"),
+                ("The selected engine is draining and leaves when its work ends", "202"),
+                ("No control token", "401"),
+                (
+                    "`deadline_s` is not positive, no eligible engine can leave, or a lifecycle "
+                    "action is already active",
+                    "409",
+                ),
+                ("The body does not match the request fields", "422"),
+                (
+                    "The router does not control the fleet, lost control during scale-in, or the "
+                    "drain is blocked",
+                    "503",
+                ),
             ),
             group="Membership",
         ),
@@ -737,6 +786,27 @@ CONTROL = Page(
             group="Engine builds",
         ),
         Route(
+            "PUT",
+            "/narwhal/engine-builds/evidence",
+            "Replaces the router's profiles, measurement sidecar, and calibration evidence for "
+            "engine builds. Both primary and standby routers accept this route up to 16 MiB. "
+            + BODY_REFUSALS
+            + f" All other responses return the {BUILDS_DOCUMENT}, with `error` set on a refusal.",
+            "The router validates the profile store, sidecar, and calibration schema before "
+            "writing files. When the configured fleet directory is read-only, the router stores "
+            "validated evidence under its writable state directory. Every successful update "
+            "clears cached takeover checks.\n\n"
+            + table(
+                STATUS,
+                ("The router stored and loaded the evidence", "200"),
+                ("No control token", "401"),
+                ("Body exceeds 16 MiB", "413"),
+                ("The profile store, sidecar, or calibration document failed validation", "422"),
+                ("The router could not write the evidence files to disk", "503"),
+            ),
+            group="Engine builds",
+        ),
+        Route(
             "POST",
             "/narwhal/engine-builds/pair",
             "Validates a bound prefill and decode engine against the next build and adds both in "
@@ -768,10 +838,10 @@ CONTROL = Page(
         Route(
             "GET",
             "/narwhal/targets",
-            "Returns one Prometheus HTTP service discovery target group for each engine, with "
-            "the labels `iid`, `backend`, `__scheme__` and `__metrics_path__`. When the fleet "
-            "sets an engine API key and the backend needs it to read the engine, the target is "
-            "the `/v1/engine-metrics` route of the engine's attestation sidecar. Prometheus sends "
+            "Returns one Prometheus HTTP service discovery target group per engine with labels "
+            "`iid`, `backend`, `__scheme__`, and `__metrics_path__`. When an engine API key is "
+            "required to scrape metrics, the target points to `/v1/engine-metrics` on the "
+            "attestation sidecar. Prometheus sends "
             "the control token with each discovery request. For the scrape setup, see [Setting up "
             "monitoring](../../observe/monitoring.md).",
             table(
@@ -786,10 +856,9 @@ CONTROL = Page(
             "GET",
             "/narwhal/handoff",
             "Returns the live [state handoff](../files/router-state.md#state-handoff) of the "
-            "router, signed in the `X-Narwhal-Handoff-Signature` header. A standby router reads "
-            "it to shadow the primary and sends a new nonce with each request, so that a recorded "
-            "response cannot pass as a later one. The response carries `Cache-Control: no-store`, "
-            "so that a cache between the routers does not return an earlier response. See "
+            "router, signed in `X-Narwhal-Handoff-Signature`. A standby router reads it with a "
+            "fresh nonce per request so recorded responses cannot replay. The response sets "
+            "`Cache-Control: no-store` so intermediate caches never serve stale state. See "
             "[Signature](../files/router-state.md#signature).",
             table(
                 CONTROL_STATUS,
@@ -941,8 +1010,34 @@ SIDECAR = Page(
                 (
                     "`groups`",
                     "list of objects",
-                    "Each cache group with its `group`, `kind`, `sliding_window`, resident "
-                    "block `identities` and count of `unnamed` blocks.",
+                    "Each GPU cache group with its `group`, `kind`, `sliding_window`, "
+                    "`block_size`, resident block `identities` and count of `unnamed` blocks.",
+                ),
+                (
+                    "`host_known`",
+                    "boolean",
+                    "True when the sidecar has the full host-RAM cache state.",
+                ),
+                (
+                    "`host_reason`",
+                    "string",
+                    "Why the host-RAM cache state is known or unknown.",
+                ),
+                (
+                    "`host_block_size`",
+                    "integer or null",
+                    "Tokens in one host-RAM cache block.",
+                ),
+                (
+                    "`host_pool`",
+                    "string or null",
+                    "Shared host or rack KV pool identifier from `--host-kv-pool`, or null.",
+                ),
+                (
+                    "`host_groups`",
+                    "list of objects",
+                    "Each host-RAM cache group with its `group`, `kind`, `sliding_window`, "
+                    "`block_size`, `pool`, resident block `identities` and `unnamed` count.",
                 ),
                 ("`epoch`", "string", "ID of this sidecar process."),
                 (
@@ -964,9 +1059,11 @@ SIDECAR = Page(
             "GET",
             "/v1/residency/events",
             "Returns the cache changes after the sequence number `after`, with `epoch`, "
-            "`sequence`, `block_size`, `reason` and the list of `changes`. Each change has its "
-            "`sequence`, whether it `cleared` the cache, and the identities `stored` and "
-            "`removed` in each group. The sidecar keeps the changes of the latest "
+            "`sequence`, `block_size`, `reason`, host-tier status (`host_known`, "
+            "`host_block_size`, `host_reason`, `host_pool`) and the list of `changes`. Each "
+            "change has its `sequence`, whether it `cleared` GPU or `host_cleared` host blocks, "
+            "and the identities `stored` and `removed` in `groups` and `host_groups`. The "
+            "sidecar keeps the changes of the latest "
             f"{MAX_RETAINED_CHANGES:,} cache-event batches, up to "
             f"{MAX_RETAINED_CHANGE_BLOCKS:,} stored and removed identities in total. Past that "
             "total, the sidecar drops the oldest batches and always keeps the latest one.",

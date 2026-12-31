@@ -148,7 +148,8 @@ PAGES = (
                 "expired or cancelled by the client.",
                 "traffic",
                 "narwhal_(offered|unsized_offered|served|slo_met|served_after_retry|refused|"
-                "rejected|standby_refusals|invalid_requests|failed|expired|cancelled)_total",
+                "rejected|standby_refusals|invalid_requests|failed|expired|cancelled|preempted|"
+                "priority_requests)_total",
             ),
             Section(
                 "Attempts, retries and tokens",
@@ -165,7 +166,8 @@ PAGES = (
                 "traffic",
                 "narwhal_(http_retained.*|admission_.*|router_loop_lag_seconds|"
                 "request_sizing_delay_seconds|media_length_estimates_total|"
-                "saturation_threshold_seconds|queued|queue_.*|"
+                "saturation_threshold_seconds|queued|queue_.*|priority_queued|"
+                "priority_admission_wait_seconds|"
                 "waiting_.*|engine_seats|seat_seconds)",
             ),
             Section(
@@ -181,8 +183,8 @@ PAGES = (
         path="reference/telemetry/control-metrics.md",
         title="Role control metrics",
         description=(
-            "Router role change, controller decision, demand evidence, and decode floor metrics "
-            "with types, labels, and descriptions."
+            "Router role change, controller decision, autoscaling, demand evidence, and decode "
+            "floor metrics with types, labels, and descriptions."
         ),
         intro=(
             "A controller decision is a split of the engines between prefill and decode that "
@@ -220,6 +222,13 @@ PAGES = (
             Section("Role changes", "", "control", "narwhal_flips?_.*"),
             Section("Decode floor", "", "control", "narwhal_decode_.*"),
             Section(
+                "Autoscaling",
+                "These metrics report capacity-weighted `P0` and `P1` engine targets and "
+                "autoscaling decisions. `P2` demand is excluded.",
+                "control",
+                "narwhal_autoscaling_.*",
+            ),
+            Section(
                 "Demand evidence",
                 "These metrics report the evidence that gates a move of an engine from decode "
                 "to prefill. See [Demand "
@@ -248,6 +257,10 @@ PAGES = (
                     "[Health, ejections and holds](#health-ejections-and-holds)",
                 ),
                 (
+                    "GPU and host-RAM prefix-cache residency views and snapshot resyncs",
+                    "[Prefix residency](#prefix-residency)",
+                ),
+                (
                     "Which router is active, standby or fenced, and whether it admits traffic",
                     "[Router lease](#router-lease)",
                 ),
@@ -271,6 +284,7 @@ PAGES = (
                 "narwhal_(instance_role|pool_.*|resident_requests|engine_requests_total|"
                 "prefill_below_floor.*)",
             ),
+            Section("Prefix residency", "", "engines", "narwhal_engine_residency_.*"),
             Section("Health, ejections and holds", "", "engines"),
             Section("Router lease", "", "runtime", "narwhal_router_.*"),
             Section("Monitoring loop", "", "runtime", "narwhal_(monitoring|event_loop)_.*"),
@@ -450,6 +464,21 @@ STATE: dict[str, Any] = {
         },
     },
     "demand_evidence": {"trend_ratio": 1.0, "risk_events": {"slot_wait": 1}},
+    "autoscaling": {
+        "enabled": True,
+        "advisory": True,
+        "desired_swing": 2,
+        "active_swing": 2,
+        "desired_total": 2,
+        "active_total": 2,
+        "pinned_total": 0,
+        "p01_prefill_work": 0.5,
+        "p01_decode_work": 0.5,
+        "p01_aggregate_work": 1.0,
+        "decode_kv_utilization": 0.25,
+        "refusal_count": 0,
+        "decisions": {"hold:within_band": 1},
+    },
     "attainment": {"pruned_buckets": 1, "pruned_outcomes": 1},
 }
 DEPLOYMENT_STATUS: dict[str, Any] = {

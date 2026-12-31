@@ -25,14 +25,15 @@ FLEET = """{
 COMPLETE_FLEET = """{
   "schema": "narwhal.fleet", "schema_version": 2, "model": "complete-model",
   "engines": [
-    {"iid": "p0", "url": "http://p0:8000", "role": "prefill", "pin": true,
+    {"iid": "p0", "url": "http://p0:8000", "role": "prefill", "pin": true, "node": "worker-0",
      "attestation_url": "http://p0:8010/v1/attestation",
      "shared_device": {"group": "g0", "gpu_uuid": "GPU-0", "device_allowance": 0.9,
-                       "gpu_memory_utilization": 0.4}},
+                       "gpu_memory_utilization": 0.4},
+     "hardware": {"accelerator": "accel", "accelerators_per_engine": 2, "tensor_parallel": 2}},
     {"iid": "d0", "url": "http://d0:8000", "role": "decode",
      "shared_device": {"group": "g0", "gpu_uuid": "GPU-0", "device_allowance": 0.9,
                        "gpu_memory_utilization": 0.5}},
-    {"iid": "d1", "url": "http://d1:8000", "role": "decode"}
+    {"iid": "d1", "url": "http://d1:8000", "role": "decode", "backfill": true}
   ],
   "slo": {"ttft_s": 3.0, "tpot_s": 0.2, "router_overhead_s": 0.01, "origin": "derived"},
   "controller": {"monitor_interval_s": 0.5, "monitor_failure_limit": 4, "advisory": true,
@@ -53,7 +54,10 @@ COMPLETE_FLEET = """{
     "retry_cap_s": 2.0, "retry_budget": 5, "retry_replenish": 0.5, "max_request_bytes": 1024,
     "max_response_bytes": 2048, "max_journal_bytes": 1048576, "prefill_on_decode": true,
     "media_domains": ["media.example"], "media_min_pixels": 65536,
-    "media_max_pixels": 16777216},
+    "media_max_pixels": 16777216, "priority_header": "x-narwhal-priority",
+    "priority_auth_env": "NARWHAL_PRIORITY_TOKENS", "p1_queue_capacity": 4,
+    "p1_queue_timeout_s": 2.0, "p1_max_pressure": 0.85, "p2_queue_capacity": 6,
+    "p2_queue_timeout_s": 5.0, "p2_max_pressure": 0.6},
   "engine": {"backend": "vllm", "connector": "nixl", "dialect": "vllm", "tokenize": false,
     "chars_per_token": 4.2, "tokenize_timeout_s": 1.0, "control_connections": 9,
     "engine_api_key_env": "NARWHAL_TEST_ENGINE_KEY", "pool_timeout_s": 3.0,
@@ -74,8 +78,13 @@ COMPLETE_FLEET = """{
     "model_dtype": "bfloat16", "kv_heads": 8, "head_size": 128, "hidden_layers": 32,
     "attention_backend": "TEST_ATTN", "kv_cache_dtype": "auto", "cross_layers_blocks": false,
     "hybrid_kv_cache_manager": false, "connector": "NixlConnector", "kv_role": "kv_both",
-    "transfer_mode": "pull", "speculative_config": "none", "enforce_handshake_compat": true},
-  "hardware": {"accelerator": "accel", "accelerators_per_engine": 2, "tensor_parallel": 2}
+    "transfer_mode": "pull", "speculative_config": "none", "speculative_cache_compatible": true,
+    "enforce_handshake_compat": true},
+  "hardware": {"accelerator": "accel", "accelerators_per_engine": 2, "tensor_parallel": 2},
+  "autoscaling": {"advisory": false, "min_engines": 3, "max_engines": 8,
+    "target_utilization": 0.7, "kv_headroom_ratio": 0.75, "refusal_window_s": 45.0,
+    "refusal_count_trigger": 2, "scale_up_cooldown_s": 20.0, "scale_down_cooldown_s": 90.0,
+    "hysteresis_margin": 0.15, "scale_up_confirmations": 3, "scale_down_confirmations": 4}
 }"""
 
 

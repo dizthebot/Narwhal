@@ -69,7 +69,13 @@ def environment(args: argparse.Namespace, environ: Mapping[str, str]) -> dict[st
                 )
                 return None
         try:
-            planned = args.action in ("plan", "run")
+            planned = args.action in ("plan", "run") or (
+                args.action == "roll"
+                and (
+                    getattr(args, "release", None) is not None
+                    or getattr(args, "release_manifest", None) is not None
+                )
+            )
             skipped = bool(getattr(args, "skip_signature_check", False))
             written = bool(getattr(args, "fleet_written", None))
             loaded = fleet_spec.load(
@@ -88,7 +94,11 @@ def environment(args: argparse.Namespace, environ: Mapping[str, str]) -> dict[st
                 print(f"Note: {unsigned_note(args)}")
         except (deploy_inputs.InputError, ValueError) as error:
             problems = getattr(error, "problems", None) or [str(error)]
-            invalid(args.action, [fleet_spec.terms(problem) for problem in problems])
+            invalid(
+                args.action,
+                [fleet_spec.terms(problem) for problem in problems],
+                source_path=args.fleet,
+            )
             return None
     attached = args.action in ATTACH_ACTIONS and args.namespace
     if attached and args.namespace != env.get(cluster_client.NAMESPACE):

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -38,11 +39,12 @@ from ...runtime.residency import ResidencySubscriptions
 from ...runtime.standby import lease_refused, lease_role
 from ...runtime.standby import ready as router_ready
 from ...runtime.transfer_refresh import TransferRefresh
+from ...scheduling.autoscaling import AutoscalingPolicy, disabled_autoscaling_snapshot
 from ...scheduling.controller import ReactiveController
 from ...scheduling.health import DriftTracker
 from ...scheduling.monitor import InstanceMonitor
 from ...scheduling.scheduler.placement import GlobalScheduler
-from ...types import Instance, Phase, Role, RoleModel
+from ...types import PRIORITIES, Instance, Phase, Role, RoleModel
 from ..admission import AdmissionQueue, PlacementRefused, QueueExpired, QueueFull
 from ..completion import output_cap
 from ..dispatch import Dispatcher, placement_hold
@@ -52,11 +54,13 @@ from ..lifecycle import QUEUE_STAGES, RequestLifecycle
 from ..outcomes import (
     INFLIGHT_LIMIT_MESSAGE,
     OUTCOME_REASONS,
+    TERMINALS,
     RequestExpired,
     RouterHeld,
     error_response,
     failure_reason,
 )
+from ..priority import classify_priority
 from ..records import deadline_response, not_ready_response, overloaded_response, refuse_request
 from ..retry import RetryBudget
 from ..saturation import (
@@ -139,7 +143,7 @@ class NarwhalRouter:
             prefill_correction_min_samples=cfg.reactive_prefill_correction_min_samples,
         )
         for spec in self.membership:
-            self.monitor.add(Instance(iid=spec.iid, url=spec.url, role=spec.role))
+            self.monitor.add(Instance(iid=spec.iid, url=spec.url, role=spec.role, node=spec.node))
         self.shared_members = self._shared_members()
         shared_groups = {
             iid: group for group, members in self.shared_members.items() for iid in members
@@ -191,12 +195,17 @@ class NarwhalRouter:
         )
         self.sizer = RequestSizer(self)
         self.scheduler.recheck_cache_evidence = self.sizer.recheck_cache_evidence
+        self.scheduler.unbacked_gpu_locality = lambda iid: self.residency.unbacked_gpu_blocks(
+            iid,
+            prefill_peers={inst.iid for inst in self.scheduler.live_instances(Role.PREFILL)},
+        )
         self.lifecycle = LifecycleManager(self)
         if cfg.engine_restart_policy == "whole_wave":
             self.scheduler.on_eject = lambda iid: self.lifecycle.require_restart_wave(
                 f"engine {iid} was excluded"
             )
         self.first_output_waits: dict[asyncio.Timeout, tuple[str, str]] = {}
+        self.preemptible_decodes: dict[str, tuple[str, float, asyncio.Event, RequestLifecycle]] = {}
         self.lifecycle_transport = transport
         self.residency_client = httpx.AsyncClient(timeout=cfg.health_timeout_s, transport=transport)
         self.backend = load_backend(cfg.backend)
@@ -224,6 +233,9 @@ class NarwhalRouter:
         model = self.role_switch.model
         self.scheduler.availability.roles_bound = model is not RoleModel.ROUTER
         self.scheduler.pinned = self._pinned()
+        self.scheduler.backfill_engines = frozenset(
+            spec.iid for spec in self.membership if spec.backfill
+        )
         if model is RoleModel.ENGINE:
             self.scheduler.switch_requires_idle = self.role_switch.requires_idle
             self.scheduler.on_flip = self._begin_switch
@@ -233,6 +245,7 @@ class NarwhalRouter:
             "admission": self._admission_mode(),
         }
         self.served = 0
+        self.preempted = 0
         self.slo_met = 0
         self.failed = 0
         self.refused = 0
@@ -241,6 +254,7 @@ class NarwhalRouter:
         self.invalid_requests = 0
         self.offered = 0
         self.ingress_inflight = 0
+        self.ingress_by_priority: Counter[str] = Counter()
         self.ingress_high_water = 0
         self.loop_lag_s = 0.0
         self.sizing_delays = RecentDelays(SIZING_WINDOW_S, clock, min_samples=SIZING_MIN_SAMPLES)
@@ -254,6 +268,7 @@ class NarwhalRouter:
         self.outcome_reasons: dict[str, Counter[str]] = {
             terminal: Counter() for terminal in OUTCOME_REASONS
         }
+        self.priority_outcomes: dict[str, Counter[str]] = {level: Counter() for level in PRIORITIES}
         self.adopted = AdoptedCounts(exported=OUTCOME_REASONS)
         self.standby_refusals: Counter[str] = Counter()
         self.attempt_failures: Counter[tuple[str, str]] = Counter()
@@ -274,6 +289,9 @@ class NarwhalRouter:
             "one, including KV handoff and decode seat wait",
             cfg.slo.tpot_s,
         )
+        self.autoscaling: AutoscalingPolicy | None = (
+            AutoscalingPolicy(cfg.autoscaling, clock=clock) if cfg.autoscaling is not None else None
+        )
         self.controller = ReactiveController(
             self.monitor,
             self.scheduler,
@@ -291,6 +309,7 @@ class NarwhalRouter:
             evidence_min_arrivals=cfg.reactive_evidence_min_arrivals,
             demand_rise_tolerance=cfg.reactive_demand_rise_tolerance,
             decode_recovery=cfg.reactive_decode_recovery,
+            autoscaling=self.autoscaling,
         )
         self.scheduler.switch_hold_s = 3 * cfg.reactive_step_s
         self.scheduler.output_estimator = self.controller.demand.output_estimator
@@ -299,11 +318,25 @@ class NarwhalRouter:
         self.max_concurrent = max_concurrent if max_concurrent is not None else cfg.max_connections
         self.inflight = 0
         self.admission_queue = AdmissionQueue[bool](
-            cfg.serving.queue_capacity, cfg.serving.queue_timeout_s, clock=clock
+            cfg.serving.queue_capacity,
+            cfg.serving.queue_timeout_s,
+            clock=clock,
+            capacities={
+                "P0": cfg.serving.queue_capacity,
+                "P1": cfg.serving.p1_queue_capacity,
+                "P2": cfg.serving.p2_queue_capacity,
+            },
+            waits={
+                "P0": cfg.serving.queue_timeout_s,
+                "P1": cfg.serving.queue_timeout_for("P1"),
+                "P2": cfg.serving.queue_timeout_for("P2"),
+            },
         )
         self.control_wakeup = asyncio.Event()
         self.dispatcher = Dispatcher(self)
-        self.monitor.on_capacity_change = self.dispatcher.notify
+        self._defer_notify = 0
+        self._notify_pending = False
+        self.monitor.on_capacity_change = self._notify_capacity
         self.scheduler.on_availability_change = self.dispatcher.notify
         self.retry_budget = RetryBudget(cfg.serving.retry_budget, cfg.serving.retry_replenish)
         wait_scale = cfg.serving.queue_timeout_s or cfg.slo.ttft_s
@@ -316,6 +349,16 @@ class NarwhalRouter:
         self.histograms.append(waits)
         self.queue_wait = {
             stage: waits.labels(stage, slo_label(wait_scale)) for stage in QUEUE_STAGES
+        }
+        priority_waits = slo_histogram(
+            "narwhal_priority_admission_wait_seconds",
+            "Admission queue wait per original request by priority class",
+            wait_scale,
+            ("priority",),
+        )
+        self.histograms.append(priority_waits)
+        self.priority_admission_wait = {
+            level: priority_waits.labels(level, slo_label(wait_scale)) for level in PRIORITIES
         }
         self._seat_since: dict[str, float] = {}
         self.seat = self._histogram(
@@ -342,7 +385,9 @@ class NarwhalRouter:
             return frozenset(self.membership.ids)
         return frozenset(spec.iid for spec in self.membership if spec.pin)
 
-    def apply_membership(self, membership: Membership) -> None:
+    def apply_membership(
+        self, membership: Membership, *, roles: Mapping[str, Role] | None = None
+    ) -> None:
         """Install the next membership generation after a join or leave."""
         current = self.membership
         if membership.generation <= current.generation:
@@ -362,7 +407,7 @@ class NarwhalRouter:
         shared = sorted(spec.iid for spec in (*removed, *added) if spec.shared_device is not None)
         if shared:
             raise ValueError(f"shared-device membership cannot change: {', '.join(shared)}")
-        self._install(membership, removed, added)
+        self._install(membership, removed, added, roles=roles)
         for spec in added:
             self.scheduler.roles.joined(spec.iid)
 
@@ -390,21 +435,32 @@ class NarwhalRouter:
         self._install(membership, removed, added)
 
     def _install(
-        self, membership: Membership, removed: list[EngineSpec], added: list[EngineSpec]
+        self,
+        membership: Membership,
+        removed: list[EngineSpec],
+        added: list[EngineSpec],
+        *,
+        roles: Mapping[str, Role] | None = None,
     ) -> None:
         self.membership = membership
         for spec in removed:
             self._forget_engine(spec)
         for spec in added:
-            self.monitor.add(Instance(iid=spec.iid, url=spec.url, role=spec.role))
+            role = roles.get(spec.iid, spec.role) if roles is not None else spec.role
+            self.monitor.add(Instance(iid=spec.iid, url=spec.url, role=role, node=spec.node))
             self.trust.configure(spec.url)
             self.verifier.verified_at.pop(spec.iid, None)
+        for spec in membership:
+            self.monitor.instances[spec.iid].node = spec.node
         ordered = [(iid, self.monitor.instances[iid]) for iid in membership.ids]
         self.monitor.instances.clear()
         self.monitor.instances.update(ordered)
         self.residency.sync(membership.specs)
         self.shared_members = self._shared_members()
         self.scheduler.pinned = self._pinned()
+        self.scheduler.backfill_engines = frozenset(
+            spec.iid for spec in membership if spec.backfill
+        )
         self.scheduler.builds = self.builds.placement(membership.ids)
         self.scheduler.refresh_floor_state()
         self.controller.membership_changed()
@@ -671,6 +727,89 @@ class NarwhalRouter:
             return "token_ids"
         return "reported" if dialect.reports_output_tokens else "unavailable"
 
+    def register_preemptible_decode(
+        self, state: RequestLifecycle, decode_iid: str
+    ) -> asyncio.Event:
+        """Register an in-flight `P2` decode stream and return its preemption event."""
+        event = asyncio.Event()
+        self.preemptible_decodes[state.rid] = (decode_iid, self._clock(), event, state)
+        return event
+
+    def unregister_preemptible_decode(self, rid: str) -> None:
+        """Remove `rid` from the registry of preemptible in-flight `P2` decode streams."""
+        self.preemptible_decodes.pop(rid, None)
+
+    def _notify_capacity(self) -> None:
+        if self._defer_notify > 0:
+            self._notify_pending = True
+            return
+        self.dispatcher.notify()
+        self.admission_queue.notify()
+
+    @contextlib.contextmanager
+    def defer_capacity_notify(self) -> Iterator[None]:
+        """Defer capacity notifications until an atomic preemption and claim finishes."""
+        self._defer_notify += 1
+        try:
+            yield
+        finally:
+            self._defer_notify -= 1
+            if self._defer_notify == 0 and self._notify_pending:
+                self._notify_pending = False
+                self._notify_capacity()
+
+    def preempt_p2_decodes(
+        self,
+        needed: int = 1,
+        *,
+        engines: Collection[str] | None = None,
+        reason: str = "p0_slot_wait",
+    ) -> list[str]:
+        """Preempt up to `needed` in-flight `P2` decode streams and release their seats."""
+        if needed <= 0 or not self.preemptible_decodes:
+            return []
+        allowed = None if engines is None else set(engines)
+        candidates = [
+            (state.tokens, -started_at, rid, decode_iid, event, state)
+            for rid, (decode_iid, started_at, event, state) in self.preemptible_decodes.items()
+            if allowed is None or decode_iid in allowed
+        ]
+        if not candidates:
+            return []
+        candidates.sort()
+        preempted: list[str] = []
+        for _, _, rid, _, event, state in candidates[:needed]:
+            self.preemptible_decodes.pop(rid, None)
+            state.pending_preempt_reason = reason
+            state.release()
+            event.set()
+            preempted.append(rid)
+        return preempted
+
+    def pool_pressure(self) -> float:
+        """Return the higher of current prefill and decode pool loads."""
+        return max(
+            self.scheduler.pool_load(Role.PREFILL),
+            self.scheduler.pool_load(Role.DECODE),
+        )
+
+    def _priority_blocked(self, priority: str) -> tuple[str, float]:
+        if priority == "P0":
+            return "", 0.0
+        if self.admission_queue.depth("P0") > 0:
+            return "p0_queued", 0.0
+        if priority == "P2" and (
+            self.dispatcher.queues[Phase.PREFILL].depth("P0") > 0
+            or self.dispatcher.queues[Phase.DECODE].depth("P0") > 0
+        ):
+            return "p0_queued", 0.0
+        ceiling = self.cfg.serving.max_pressure_for(priority)
+        if ceiling is not None:
+            pressure = self.pool_pressure()
+            if pressure > ceiling:
+                return "pressure", pressure
+        return "", 0.0
+
     async def serve(
         self,
         endpoint: str,
@@ -684,6 +823,8 @@ class NarwhalRouter:
         state = lifecycle or RequestLifecycle.offered(self, headers, arrived=arrived)
         rid, arrived = state.rid, state.arrived
         req = state.request
+        if "narwhal_priority" in body:
+            req.priority = classify_priority(state.auth_headers | headers, self.cfg.serving, body)
         req.input_len = state.input_estimate = self.sizer.estimate_length(body)
         req.wanted_len = output_cap(body)
         state.sized = True
@@ -701,12 +842,22 @@ class NarwhalRouter:
             invalid.headers["x-request-id"] = rid
             return invalid
         req.single_leg = single_leg(self, body)
-        state.demand_observation = self.controller.saw_arrival(
-            req.input_len, wanted_len=req.wanted_len, at=arrived
-        )
+        if self.autoscaling is not None:
+            state.demand_observation = self.controller.saw_arrival(
+                req.input_len, wanted_len=req.wanted_len, at=arrived, priority=req.priority
+            )
+        else:
+            state.demand_observation = self.controller.saw_arrival(
+                req.input_len, wanted_len=req.wanted_len, at=arrived
+            )
 
         def reserve() -> bool | None:
             if self.inflight >= self.max_concurrent:
+                return None
+            blocked, pressure = self._priority_blocked(req.priority)
+            if blocked:
+                if blocked == "pressure" and self.cfg.serving.queue_capacity_for(req.priority) == 0:
+                    raise PlacementRefused(pressure, cause="priority_pressure")
                 return None
             state.admit()
             return True
@@ -715,12 +866,14 @@ class NarwhalRouter:
             hold = placement_hold(self, Phase.PREFILL)
             if hold:
                 raise RouterHeld(hold)
+            if req.priority == "P2" and self._priority_blocked(req.priority)[0]:
+                return None
             return price_waiting(state)
 
         state.phase = "queue"
         try:
             self.monitor.waiting[rid] = req
-            if self.controller.note_prefill_risk(req, at=self._clock()):
+            if req.priority != "P2" and self.controller.note_prefill_risk(req, at=self._clock()):
                 self.control_wakeup.set()
             began = self._clock()
             try:
@@ -730,6 +883,7 @@ class NarwhalRouter:
                         deadline=state.deadline,
                         wait_s=state.queue_budget_s,
                         check=check,
+                        priority=req.priority,
                     )
                 )
             finally:
@@ -776,6 +930,7 @@ class NarwhalRouter:
         out = {
             "journal_run": self.journal.run,
             "served": self.served,
+            "preempted": self.preempted,
             "slo_met": self.slo_met,
             "offered": self.offered,
             "unsized_offered": self.unsized_offered,
@@ -805,8 +960,13 @@ class NarwhalRouter:
             "admission": {
                 "inflight": self.inflight,
                 "queued": len(self.admission_queue),
+                "queued_by_priority": self.admission_queue.depths(),
                 "queue_capacity": self.cfg.serving.queue_capacity,
                 "queue_high_water": self.admission_queue.high_water,
+                "priority_outcomes": {
+                    level: {t: self.priority_outcomes[level][t] for t in TERMINALS}
+                    for level in PRIORITIES
+                },
                 "waiting_prefill": len(self.dispatcher.queues[Phase.PREFILL]),
                 "waiting_decode": len(self.dispatcher.queues[Phase.DECODE]),
                 "limit": self.max_concurrent,
@@ -834,7 +994,8 @@ class NarwhalRouter:
             "handoff": handoff_snapshot(self),
             "serving": {
                 "http_retained": self.ingress_inflight,
-                "http_retained_limit": self.max_concurrent + self.cfg.serving.queue_capacity,
+                "http_retained_limit": self.max_concurrent
+                + self.cfg.serving.total_queue_capacity(),
                 "http_retained_high_water": self.ingress_high_water,
                 "prefill_attempts": self.prefill_attempts,
                 "decode_attempts": self.decode_attempts,
@@ -925,5 +1086,10 @@ class NarwhalRouter:
                 for f in self.scheduler.roles.flips
             ],
             "decode_floor": self.scheduler.roles.decode_floor_snapshot(),
+            "autoscaling": (
+                self.autoscaling.snapshot(self.scheduler)
+                if self.autoscaling is not None
+                else disabled_autoscaling_snapshot(self.scheduler)
+            ),
         }
         return versioned(STATE, out)

@@ -185,6 +185,16 @@ def refuse_request(state: RequestLifecycle, exc: PlacementRefused) -> JSONRespon
         )
         headers = {"retry-after": "1"}
         log.info("refused %s: decode %s", rid, cause)
+    elif cause == "priority_pressure":
+        detail = (
+            f"refused: {req.priority} pool pressure {priced_s:.2f} exceeds its admission ceiling"
+        )
+        message = (
+            f"{req.priority} traffic is held while fleet load exceeds its configured ceiling; "
+            "retry when pool pressure drops"
+        )
+        headers = {"retry-after": "1"}
+        log.info("refused %s: %s pool pressure %.2f", rid, req.priority, priced_s)
     elif cause == "aggregate_unpriced":
         detail = (
             "refused: aggregate prefill has no calibrated price while every candidate "
@@ -205,10 +215,17 @@ def refuse_request(state: RequestLifecycle, exc: PlacementRefused) -> JSONRespon
         unknown_caches = {
             iid for iid, view in router.residency.views.items() if view.supported and not view.known
         }
+        unknown_host_caches = {
+            iid
+            for iid, view in router.residency.views.items()
+            if view.supported and not (view.known and view.host_known)
+        }
         if req.cache_checked_at is None:
             advice = "retry after the router measures the prompt"
             headers = {"retry-after": "1"}
-        elif router.scheduler.fleet_may_prefill_within(req, budget, unknown_caches):
+        elif router.scheduler.fleet_may_prefill_within(
+            req, budget, unknown_caches, unknown_host_caches=unknown_host_caches
+        ):
             advice = "retry when another engine is available"
             headers = {"retry-after": "1"}
         else:
@@ -242,6 +259,12 @@ def refuse_request(state: RequestLifecycle, exc: PlacementRefused) -> JSONRespon
         )
         headers = {"retry-after": str(max(1, math.ceil(placement_s - budget)))}
         log.info("refused %s: priced %.2fs vs %.2fs budget", rid, priced_s, budget)
+    if (
+        router.autoscaling is not None
+        and req.priority != "P2"
+        and cause in ("queue", "slot_wait", "kv_capacity", "tpot")
+    ):
+        router.autoscaling.note_refusal(cause, priority=req.priority, at=router._clock())
     state.finish(
         "refused",
         error=detail,

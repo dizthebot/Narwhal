@@ -64,6 +64,7 @@ These fields also appear under `engine_contract` in the [router fleet file](../c
 | `kv_role` | string | KV role passed at engine startup. |
 | `transfer_mode` | string | Transfer mode resolved by the connector. |
 | `speculative_config` | string | Speculative decoding configuration. |
+| `speculative_cache_compatible` | boolean or null | True when the engine publishes complete KV cache events for every cache group under `speculative_config`. |
 | `enforce_handshake_compat` | boolean or null | True when the engine enforces the handshake compatibility hash (`false` is rejected). |
 
 Integer fields are nonnegative, and `0`, `""`, and `null` all indicate an unset field. Each backend populates a subset of fields. See [Engine backends](../backends.md).
@@ -305,4 +306,4 @@ The link fingerprint (`link_sha256`) is the canonical JSON SHA-256 digest of `li
 
 `narwhal deploy` populates the `fabric` rows of [deployment status](run-record.md#deployment-status) from `edge-results.json`.
 
-`narwhal deploy fabric` writes the same budget and edge files under `fabric-budget/<representative>/` and `fabric-edge/<edge>/`. It also writes `fabric.json` (`narwhal.fabric-qualification`, version 1) with input digests in `inputs`, per-group `roles` and `required_gbps` in `budgets`, and sample results in `edges`. See [Qualifying the transfer fabric](../../deploy/fabric.md).
+`narwhal deploy fabric` writes the same budget and edge files under `fabric-budget/<representative>/` and `fabric-edge/<edge>/`. A top-level `fabric.json` (`narwhal.fabric-qualification`, version 1) records input digests in `inputs`, per-group `roles` and `required_gbps` in `budgets`, and sample results in `edges`. See [Qualifying the transfer fabric](../../deploy/fabric.md).

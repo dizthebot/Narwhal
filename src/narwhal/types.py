@@ -22,6 +22,8 @@ LEG_CLASSES = (
     LEG_STREAM,
 )
 FAILURE_CLASSES = (*LEG_CLASSES, LIVENESS)
+PRIORITIES = ("P0", "P1", "P2")
+PRIORITY_RANK = {"P0": 0, "P1": 1, "P2": 2}
 
 
 class Phase(StrEnum):
@@ -65,6 +67,8 @@ class Request:
     demand_arrival: Any = None
     borrowed: bool = False
     single_leg: bool = False
+    host_cached_tokens: dict[str, int] = field(default_factory=dict)
+    priority: str = "P0"
 
     @property
     def length(self) -> int:
@@ -81,10 +85,19 @@ class Instance:
     role: Role = Role.DECODE
     prefill: dict[str, Request] = field(default_factory=dict)
     decode: dict[str, Request] = field(default_factory=dict)
+    node: str = ""
 
     def decode_tokens(self) -> int:
         """Return total tokens across all decode requests placed on the engine."""
         return sum(r.length for r in self.decode.values())
+
+    def p2_decode_tokens(self) -> int:
+        """Return total tokens across `P2` decode requests placed on the engine."""
+        return sum(r.length for r in self.decode.values() if r.priority == "P2")
+
+    def non_p2_decode_tokens(self) -> int:
+        """Return total tokens across `P0` and `P1` decode requests placed on the engine."""
+        return sum(r.length for r in self.decode.values() if r.priority != "P2")
 
     def prefill_tokens(self) -> int:
         """Return total tokens across all prefill requests placed on the engine."""

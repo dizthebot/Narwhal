@@ -7,11 +7,12 @@ from collections.abc import Iterable, Iterator, Mapping
 from prometheus_client import Histogram
 from prometheus_client.core import Metric
 
-from .control import render_controller, render_decode_floor, render_demand
+from .control import render_autoscaling, render_controller, render_decode_floor, render_demand
 from .engines import (
     render_availability,
     render_health,
     render_requests,
+    render_residency,
     render_roles,
     render_work,
 )
@@ -45,9 +46,11 @@ def render(
     yield from render_availability(state)
     yield from render_controller(state)
     yield from render_work(state)
+    yield from render_residency(state)
     if requests is not None:
         yield from render_requests(requests)
     yield from render_slo(state)
     for histogram in histograms:
         yield from histogram.collect()
     yield from render_decode_floor(state)
+    yield from render_autoscaling(state)

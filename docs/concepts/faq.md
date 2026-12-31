@@ -41,13 +41,14 @@ Before traffic opens, `fabric-budget`, `fabric-edge`, and `preflight` verify tha
 
 ## Can one fleet mix backends, models, quantization formats, or tensor-parallel sizes?
 
-No. Every serving fleet runs homogeneous engines:
+Every serving fleet requires one backend, one model checkpoint, and one quantization layout:
 
 - One model checkpoint digest (`treeSha256`), model dtype, and KV cache dtype (`NARWHAL_KV_CACHE_DTYPE`).
 - One engine backend (`vllm`, `sglang`, `trtllm`, or `llamacpp`) and one KV connector (`nixl`, `mooncake`, `ucx`, or `slot-file`).
-- One GPU count and tensor-parallel width (`gpusPerEngine`) across all engines.
 
-`narwhal deploy plan` rejects mixed GPU counts or tensor-parallel widths. At runtime, each engine's `narwhal-attest` sidecar verifies the live process, container digest, and KV layout contract before the router places work there.
+On SSH hosts and Kubernetes (`spec.engines.nodes[].gpus`), one fleet can mix tensor-parallel sizes when every pair satisfies connector rules. On vLLM NIXL, larger sizes must divide evenly by smaller ones and stay within KV head count. Prefill and decode engines must also use equal KV block sizes whenever the prefill engine has a larger tensor-parallel size. SGLang Mooncake requires divisibility, and TensorRT-LLM requires power-of-two sizes. `narwhal deploy plan` rejects unsupported pairs before starting engines.
+
+At runtime, each engine's `narwhal-attest` sidecar verifies the live process, container digest, and KV layout contract before the router places work there.
 
 The one temporary exception is a rolling image upgrade (`narwhal deploy roll`). Two attested builds of the same backend and model serve side by side while the router fences KV handoffs and prefix state per build. See [Engine attestation](attestation.md), [Engine lifecycle and membership](engine-lifecycle.md#engine-builds), [Engine backends](../reference/backends.md#checkpoint-and-kv-cache-formats), and [Upgrading a fleet](../operate/upgrade.md).
 

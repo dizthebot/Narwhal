@@ -16,18 +16,20 @@ Every route on this page requires the control token. See [Authentication](#authe
 | Lifecycle | `POST /narwhal/lifecycle/readmit` | Validate and return engines to placement. |
 | Membership | `GET /narwhal/engines` | The engine membership snapshot and its generation. |
 | Membership | `POST /narwhal/engines` | Validate an engine and add it to the fleet. |
+| Membership | `POST /narwhal/engines/scale-in` | Select a low-residency engine, drain it, and remove it from the fleet. |
 | Membership | `DELETE /narwhal/engines/{iid}` | Drain an engine and remove it from the fleet. |
 | Engine builds | `GET /narwhal/engine-builds` | Accepted engine builds and the build of each member. |
 | Engine builds | `PUT /narwhal/engine-builds` | Accept the next engine build. |
 | Engine builds | `POST /narwhal/engine-builds/promote` | Make the next engine build the current one. |
 | Engine builds | `DELETE /narwhal/engine-builds` | Withdraw the next engine build. |
+| Engine builds | `PUT /narwhal/engine-builds/evidence` | Update profile and calibration evidence for engine builds. |
 | Engine builds | `POST /narwhal/engine-builds/pair` | Validate a prefill and a decode engine of the next build and add both. |
 | Monitoring | `GET /narwhal/targets` | Engine scrape targets for Prometheus HTTP discovery. |
 | Router pair | `GET /narwhal/handoff` | The live control-plane handoff document. |
 
 ## Authentication
 
-A request to the router needs the router control token, the value of `NARWHAL_ROUTER_TOKEN` on the router, as `Authorization: Bearer <token>`. Without it the router returns HTTP 401 with `WWW-Authenticate: Bearer` and an `error` object of type `unauthenticated` and code `router_token_required`. Non-read requests (`GET`, `HEAD`, and `OPTIONS` excluded) accept bodies up to 64 KiB, returning HTTP 413 for larger payloads. For token setup, see [Security model](../../concepts/security.md).
+Control requests require `Authorization: Bearer <token>` matching `NARWHAL_ROUTER_TOKEN` on the router. Without it the router returns HTTP 401 with `WWW-Authenticate: Bearer` and an `error` object of type `unauthenticated` and code `router_token_required`. Non-read requests (`GET`, `HEAD`, and `OPTIONS` excluded) accept bodies up to 64 KiB (16 MiB on `PUT /narwhal/engine-builds/evidence`), returning HTTP 413 for larger payloads. For token setup, see [Security model](../../concepts/security.md).
 
 `POST /v1/completions` and `POST /v1/chat/completions` accept requests without a token. These routes accept `GET`, `HEAD`, and `OPTIONS` without a token:
 
@@ -125,8 +127,9 @@ Versioned fleet membership document and join outcome.
 | `engines` | list of objects | Fleet file engine entry of each member. |
 | `leaving` | list of strings | Engines that leave the membership once drained, sorted. |
 | `error` | string | Reason the request failed. Empty on success. |
-| `join` | object or null | Result of a join request. Null on the other requests, and on a join rejected with HTTP 422 for its body or with HTTP 503 before the router checked the entry. |
+| `join` | object or null | Result of a join request. Null on other requests, on HTTP 422 body errors, and on HTTP 503 before the router checks the entry. |
 | `pair` | list of objects or null | Join results for both engines in a pair join (prefill first, then decode). Null on other requests, on HTTP 422 for an entry, and on HTTP 503 before the router checks the entries. |
+| `scale_in` | object or null | Victim selection plan for a scale-in request. Null on other requests or when no eligible engine could leave. |
 
 #### `engines[]`
 
@@ -140,6 +143,8 @@ Configured engine entry in fleet membership.
 | `pin` | boolean | True when the engine keeps its initial role. |
 | `attestation_url` | string | Attestation endpoint of the engine's sidecar. Empty when the engine has none. |
 | `shared_device` | object or null | GPU memory share used in a shared-GPU group. Null for dedicated GPUs. |
+| `node` | string | Node or host that runs the engine. When empty, the router uses the `url` host to spread the opening split. |
+| `backfill` | boolean | True when the engine is designated to serve background `P2` prefill traffic. |
 
 #### `engines[].shared_device`
 
@@ -174,6 +179,19 @@ Validation outcome for a single joining engine.
 | `checks` | list of strings | Checks that the candidate passed. |
 | `failures` | list of strings | Checks that the candidate failed. Empty when the router refused the entry before validation, with the reason in `error`. |
 
+#### `scale_in`
+
+Selected scale-in victim, optional replacement flip, and drain cost estimates.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `victim_iid` | string | Engine ID selected to drain and leave the fleet. |
+| `victim_role` | `prefill` or `decode` | Role of the selected engine when scale-in began. |
+| `replacement_flip_iid` | string or null | Decode engine switched to prefill before draining the victim, or null. |
+| `drain_horizon_s` | number | Estimated seconds for resident work on the victim engine to finish. |
+| `eviction_cost_blocks` | integer | Unique GPU and local host-RAM cache blocks lost when the victim leaves. |
+| `reason` | string | Selection rule that picked the victim engine. |
+
 | Outcome | Status | Error type |
 | --- | :---: | --- |
 | The router controls the fleet | 200 | |
@@ -196,6 +214,8 @@ Candidate engine specification for a fleet join request.
 | `pin` | boolean | `false` | True when the engine keeps its initial role. |
 | `attestation_url` | string | `""` | Attestation endpoint of the engine's sidecar. A join requires it. |
 | `shared_device` | object or null | | GPU memory share used in a shared-GPU group. Joins setting this field are refused. |
+| `node` | string | `""` | Node or host that runs the engine. When empty, the router uses the `url` host to spread the opening split. |
+| `backfill` | boolean | `false` | True when the engine is designated to serve background `P2` prefill traffic. |
 
 #### `shared_device`
 
@@ -212,7 +232,7 @@ GPU memory allocation for an engine in a shared-GPU group.
 
 The response has the fields of `GET /narwhal/engines`.
 
-An engine entry sent over HTTP cannot reference environment variables with `${...}`.
+An engine entry sent over HTTP cannot reference environment variables with `${...}`. In homogeneous fleets with an `engine_contract`, the router reuses the saved fleet profile and checks a single-peer KV handoff against `engine.first_token_timeout_s`. Before serving traffic, the router assigns an unpinned joining engine to the bottlenecked role.
 
 | Outcome | Status |
 | --- | :---: |
@@ -222,6 +242,33 @@ An engine entry sent over HTTP cannot reference environment variables with `${..
 | The body is not JSON, or not a valid engine entry | 422 |
 | The router does not control the fleet, or lost control during the join | 503 |
 
+## `POST /narwhal/engines/scale-in`
+
+Selects one eligible engine, drains its resident work, and removes it from the fleet. Every response carries the membership document. A refusal sets `error`. `scale_in` reports the selected victim, optional replacement flip, drain horizon, and cache eviction cost.
+
+### Request body
+
+Scale-in request payload for draining one automatically selected engine.
+
+| Field | Type | Default | Description |
+| --- | --- | :---: | --- |
+| `deadline_s` | number | `300.0` | Seconds the drain may take before the engine passes its deadline. Must be above 0. |
+
+### Response
+
+The response has the fields of `GET /narwhal/engines`.
+
+The router ranks unpinned prefill engines ahead of decode engines by drain horizon and unbacked cache blocks. When prefill count equals `controller.min_prefill`, the router flips an eligible decode engine to prefill before draining the victim.
+
+| Outcome | Status |
+| --- | :---: |
+| The selected engine left the membership immediately | 200 |
+| The selected engine is draining and leaves when its work ends | 202 |
+| No control token | 401 |
+| `deadline_s` is not positive, no eligible engine can leave, or a lifecycle action is already active | 409 |
+| The body does not match the request fields | 422 |
+| The router does not control the fleet, lost control during scale-in, or the drain is blocked | 503 |
+
 ## `DELETE /narwhal/engines/{iid}`
 
 Drains an engine and removes it from the fleet once its resident work ends. Every response carries the membership document. A refusal sets `error`.
@@ -229,7 +276,7 @@ Drains an engine and removes it from the fleet once its resident work ends. Ever
 | Parameter | In | Type | Default | Description |
 | --- | --- | --- | :---: | --- |
 | `iid` | path | string | | ID of the engine to remove. Required. |
-| `deadline_s` | query | number | `300.0` | Seconds the drain may take before the engine is past its deadline; positive. |
+| `deadline_s` | query | number | `300.0` | Seconds the drain may take before exceeding its deadline (must be positive). |
 
 ### Response
 
@@ -344,6 +391,34 @@ The response has the fields of `GET /narwhal/engine-builds`.
 | The router accepts only the current build, or a member runs the next build | 409 |
 | The router does not control the fleet | 503 |
 
+## `PUT /narwhal/engine-builds/evidence`
+
+Replaces the router's profiles, measurement sidecar, and calibration evidence for engine builds. Both primary and standby routers accept this route up to 16 MiB. HTTP 401 returns the `unauthenticated` error object. The router rejects a mismatched request body with HTTP 422 and `{"detail": [...]}`. All other responses return the [engine builds document](../files/router-state.md#engine-builds-document), with `error` set on a refusal.
+
+### Request body
+
+Profile and calibration evidence uploaded during a rolling engine upgrade.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `profiles` | object | | Complete `narwhal.profiles` JSON document covering active and joining engines. Required. |
+| `profiles_samples` | object | | Measurement evidence sidecar matching the submitted `profiles` document. Required. |
+| `calibration` | object or null | | Updated `narwhal.first-token-calibration` document when calibration is active. |
+
+### Response
+
+The response has the fields of `GET /narwhal/engine-builds`.
+
+The router validates the profile store, sidecar, and calibration schema before writing files. When the configured fleet directory is read-only, the router stores validated evidence under its writable state directory. Every successful update clears cached takeover checks.
+
+| Outcome | Status |
+| --- | :---: |
+| The router stored and loaded the evidence | 200 |
+| No control token | 401 |
+| Body exceeds 16 MiB | 413 |
+| The profile store, sidecar, or calibration document failed validation | 422 |
+| The router could not write the evidence files to disk | 503 |
+
 ## `POST /narwhal/engine-builds/pair`
 
 Validates a bound prefill and decode engine against the next build and adds both in one generation, or rejects both. HTTP 401 returns the `unauthenticated` error object. The router rejects a mismatched request body with HTTP 422 and `{"detail": [...]}`. All other responses return the membership document, with `error` set if refused.
@@ -369,6 +444,8 @@ Prefill engine entry for a pair join.
 | `pin` | boolean | `false` | True when the engine keeps its initial role. |
 | `attestation_url` | string | `""` | Attestation endpoint of the engine's sidecar. A join requires it. |
 | `shared_device` | object or null | | GPU memory share used in a shared-GPU group. Joins setting this field are refused. |
+| `node` | string | `""` | Node or host that runs the engine. When empty, the router uses the `url` host to spread the opening split. |
+| `backfill` | boolean | `false` | True when the engine is designated to serve background `P2` prefill traffic. |
 
 #### `prefill.shared_device`
 
@@ -393,6 +470,8 @@ Decode engine entry for a pair join.
 | `pin` | boolean | `false` | True when the engine keeps its initial role. |
 | `attestation_url` | string | `""` | Attestation endpoint of the engine's sidecar. A join requires it. |
 | `shared_device` | object or null | | GPU memory share used in a shared-GPU group. Joins setting this field are refused. |
+| `node` | string | `""` | Node or host that runs the engine. When empty, the router uses the `url` host to spread the opening split. |
+| `backfill` | boolean | `false` | True when the engine is designated to serve background `P2` prefill traffic. |
 
 #### `decode.shared_device`
 
@@ -421,7 +500,7 @@ Each object uses the same fields as a fleet-file engine entry, without environme
 
 ## `GET /narwhal/targets`
 
-Returns one Prometheus HTTP service discovery target group for each engine, with the labels `iid`, `backend`, `__scheme__` and `__metrics_path__`. When the fleet sets an engine API key and the backend needs it to read the engine, the target is the `/v1/engine-metrics` route of the engine's attestation sidecar. Prometheus sends the control token with each discovery request. For the scrape setup, see [Setting up monitoring](../../observe/monitoring.md).
+Returns one Prometheus HTTP service discovery target group per engine with labels `iid`, `backend`, `__scheme__`, and `__metrics_path__`. When an engine API key is required to scrape metrics, the target points to `/v1/engine-metrics` on the attestation sidecar. Prometheus sends the control token with each discovery request. For the scrape setup, see [Setting up monitoring](../../observe/monitoring.md).
 
 | Outcome | Status | Error type |
 | --- | :---: | --- |
@@ -431,7 +510,7 @@ Returns one Prometheus HTTP service discovery target group for each engine, with
 
 ## `GET /narwhal/handoff`
 
-Returns the live [state handoff](../files/router-state.md#state-handoff) of the router, signed in the `X-Narwhal-Handoff-Signature` header. A standby router reads it to shadow the primary and sends a new nonce with each request, so that a recorded response cannot pass as a later one. The response carries `Cache-Control: no-store`, so that a cache between the routers does not return an earlier response. See [Signature](../files/router-state.md#signature).
+Returns the live [state handoff](../files/router-state.md#state-handoff) of the router, signed in `X-Narwhal-Handoff-Signature`. A standby router reads it with a fresh nonce per request so recorded responses cannot replay. The response sets `Cache-Control: no-store` so intermediate caches never serve stale state. See [Signature](../files/router-state.md#signature).
 
 | Parameter | In | Type | Default | Description |
 | --- | --- | --- | --- | --- |

@@ -92,6 +92,25 @@ def test_apply_adopts_a_later_membership_whose_engines_have_profiles(
     )
 
 
+def test_apply_preserves_node_across_membership_handoff(doc, replacement, write_profiles):
+    rows = [
+        *doc["membership"]["engines"],
+        {
+            "iid": "d2",
+            "url": "http://engine-2.engines.default.svc:8000",
+            "role": "decode",
+            "node": "worker-b",
+        },
+    ]
+    write_profiles(["p0", "d0", "d1", "d2"])
+
+    report = state.apply(replacement, later_membership(doc, rows))
+
+    assert report.membership_adopted
+    assert replacement.membership.spec("d2").node == "worker-b"
+    assert replacement.monitor.instances["d2"].node == "worker-b"
+
+
 def test_apply_refuses_a_later_membership_without_profiles(doc, replacement):
     rows = [*doc["membership"]["engines"], {"iid": "d2", "url": "http://d2:8000", "role": "decode"}]
 
@@ -360,18 +379,21 @@ def test_apply_restores_accepted_builds(upgrading, make_router, contract):
     [("standby_peer", "http://peer:8000"), ("lease", object())],
     ids=["standby-peer", "lease"],
 )
-def test_apply_drops_next_build_on_router_pair(
-    upgrading, make_router, contract, caplog, name, value
+def test_apply_preserves_next_build_on_router_pair_and_clears_checked_engines(
+    upgrading, make_router, contract, upgrade, name, value
 ):
     replacement = make_router(engine_contract=contract)
     setattr(replacement, name, value)
+    replacement.checked_engines = ("p0", "d0")
+    replacement.checked_exact = True
 
     assert state.apply(replacement, state.snapshot(upgrading)).applied
 
-    assert (replacement.builds.current, replacement.builds.next) == (contract, None)
-    assert (replacement.builds.bound, replacement.builds.on_next) == ((), set())
-    assert replacement.scheduler.builds is None
-    assert "handoff next engine build dropped" in caplog.text
+    assert (replacement.builds.current, replacement.builds.next) == (contract, upgrade)
+    assert replacement.builds.bound == ("d1",)
+    assert replacement.scheduler.builds == {"p0": "current", "d0": "current", "d1": "next"}
+    assert replacement.checked_engines == ()
+    assert replacement.checked_exact is False
 
 
 def test_apply_keeps_promoted_build(upgrading, make_router, contract, bind_members):
@@ -396,10 +418,111 @@ def test_apply_keeps_next_build_after_fleet_file_edit(
     edited = make_router(engine_contract=upgrade)
 
     assert state.apply(edited, state.snapshot(upgrading)).applied
-
     assert (edited.builds.current, edited.builds.next) == (upgrade, second)
     assert edited.builds.origin == upgrade.fingerprint()
     assert edited.scheduler.builds == {"p0": "current", "d0": "current", "d1": "next"}
+
+
+def test_apply_adopts_readonly_engine_build_evidence_mid_roll_and_post_promotion(
+    make_router, contract, upgrade, bind_members, tmp_path
+):
+    from narwhal.config import EngineSpec
+    from narwhal.profiling.model import nominal_profile
+    from narwhal.profiling.store import ProfileStore
+    from narwhal.types import Role
+
+    # Build a read-only fleet directory holding only initial p0/d0/d1 profiles.
+    ro_dir = tmp_path / "ro-fleet"
+    ro_dir.mkdir(mode=0o700)
+    ro_profiles = ro_dir / "profiles.json"
+    ro_cal = ro_dir / "first-token-calibration.json"
+    ro_cal.write_text('{"schema": "narwhal.first-token-calibration", "schema_version": 1}\n')
+    base_store = ProfileStore(ro_profiles, load=False)
+    for iid in ("p0", "d0", "d1"):
+        base_store.put(
+            nominal_profile(
+                iid,
+                prefill_token_s=0.001,
+                token_interval_s=0.005,
+                kv_capacity_tokens=65536,
+                max_requests=64,
+            )
+        )
+
+    # Populate state_dir/engine-build-evidence with an extra engine d2 and updated calibration.
+    state_dir = tmp_path / "router-state"
+    ev_dir = state_dir / "engine-build-evidence"
+    ev_dir.mkdir(mode=0o700, parents=True)
+    ev_profiles = ev_dir / "profiles.json"
+    ev_cal = ev_dir / "first-token-calibration.json"
+    ev_cal.write_text(
+        json.dumps(
+            {
+                "schema": "narwhal.first-token-calibration",
+                "schema_version": 1,
+                "contract_fingerprint": upgrade.fingerprint(),
+            }
+        )
+        + "\n"
+    )
+    ev_store = ProfileStore(ev_profiles, load=False)
+    for iid in ("p0", "d0", "d1", "d2"):
+        ev_store.put(
+            nominal_profile(
+                iid,
+                prefill_token_s=0.001,
+                token_interval_s=0.005,
+                kv_capacity_tokens=65536,
+                max_requests=64,
+            )
+        )
+
+    # Primary router mid-roll has d2 joined on the next build.
+    primary = make_router(
+        engine_contract=contract,
+        state_path=state_dir / "router-state.json",
+        profiles_path=ev_profiles,
+    )
+    accept_build(primary, upgrade, ["d1", "d2"])
+    primary.builds.record("d1", upgrade)
+    primary.builds.record("d2", upgrade)
+    d2_spec = EngineSpec("d2", "http://d2:8000", Role.DECODE)
+    primary.apply_membership(primary.membership.joined(d2_spec))
+    primary.lifecycle.process_starts.update(dict.fromkeys(primary.membership.ids, 1.0))
+
+    standby_mid = make_router(
+        engine_contract=contract,
+        state_path=state_dir / "router-state.json",
+        profiles_path=ro_profiles,
+        first_token_calibration_path=ro_cal,
+    )
+    mid_report = state.apply(standby_mid, json.loads(json.dumps(state.snapshot(primary))))
+    assert mid_report.applied
+    assert standby_mid.cfg.profiles_path == ev_profiles
+    assert standby_mid.cfg.first_token_calibration_path == ev_cal
+    assert standby_mid.scheduler.profiles is standby_mid.profiles
+    assert standby_mid.monitor.profiles is standby_mid.profiles
+    assert standby_mid.scheduler.profiles.get("d2") is not None
+    assert standby_mid.monitor.profiles.get("d2") is not None
+
+    # After promotion, saved.next is None while saved.current != origin; failover must still load
+    # engine-build-evidence so calibration matches the promoted contract before router pods roll.
+    bind_members(primary)
+    promote_build(primary)
+    standby_post = make_router(
+        engine_contract=contract,
+        state_path=state_dir / "router-state.json",
+        profiles_path=ro_profiles,
+        first_token_calibration_path=ro_cal,
+    )
+    post_report = state.apply(standby_post, json.loads(json.dumps(state.snapshot(primary))))
+    assert post_report.applied
+    assert standby_post.builds.next is None
+    assert standby_post.cfg.engine_contract == upgrade
+    assert standby_post.cfg.profiles_path == ev_profiles
+    assert standby_post.cfg.first_token_calibration_path == ev_cal
+    assert standby_post.scheduler.profiles is standby_post.profiles
+    assert standby_post.scheduler.profiles.get("d2") is not None
 
 
 @pytest.mark.parametrize("build", ["current", "next"])
@@ -422,3 +545,57 @@ def test_apply_keeps_changed_fleet_file_contract(upgrading, make_router, contrac
 
     assert replacement.cfg.engine_contract == changed
     assert replacement.builds.next is None
+
+
+def test_apply_decodes_v2_handoff_carrying_accepted_builds_without_origin(
+    upgrading, make_router, contract, upgrade, token, earlier_signature
+):
+    doc = copy.deepcopy(state.snapshot(upgrading))
+    doc["schema_version"] = 2
+    doc.pop("nonce", None)
+    doc.pop("demand_risk", None)
+    doc["builds"].pop("origin", None)
+    body = body_of(doc)
+
+    verified = state.verified(body, earlier_signature(doc, body, token), token, NONCE)
+    assert state.earlier_release(verified)
+
+    replacement = make_router(engine_contract=contract)
+    report = state.apply(replacement, verified)
+
+    assert report.applied
+    assert (replacement.builds.current, replacement.builds.next) == (contract, upgrade)
+    assert replacement.builds.bound == ("d1",)
+    assert replacement.builds.on_next == {"d1"}
+    assert replacement.builds.origin == contract.fingerprint()
+    assert replacement.scheduler.builds == {"p0": "current", "d0": "current", "d1": "next"}
+
+
+def test_apply_preserves_mid_roll_builds_when_standby_fleet_matches_next_contract(
+    upgrading, make_router, contract, upgrade
+):
+    replacement = make_router(engine_contract=upgrade)
+
+    report = state.apply(replacement, state.snapshot(upgrading))
+
+    assert report.applied
+    assert (replacement.builds.current, replacement.builds.next) == (contract, upgrade)
+    assert replacement.builds.bound == ("d1",)
+    assert replacement.builds.on_next == {"d1"}
+    assert replacement.scheduler.builds == {"p0": "current", "d0": "current", "d1": "next"}
+
+
+def test_apply_drops_saved_current_contract_when_fleet_removes_engine_contract(
+    make_router, contract
+):
+    earlier = make_router(engine_contract=contract)
+    doc = state.snapshot(earlier)
+    replacement = make_router(engine_contract=None)
+
+    report = state.apply(replacement, doc)
+
+    assert report.applied
+    assert replacement.cfg.engine_contract is None
+    assert replacement.builds.current is None
+    assert replacement.builds.next is None
+    assert replacement.builds.origin is None

@@ -20,6 +20,9 @@ def engine_row(e: EngineSpec) -> dict[str, Any]:
         | ({"pin": True} if e.pin else {})
         | ({"attestation_url": e.attestation_url} if e.attestation_url else {})
         | ({"shared_device": asdict(e.shared_device)} if e.shared_device else {})
+        | ({"node": e.node} if e.node else {})
+        | ({"hardware": e.hardware.fields()} if e.hardware else {})
+        | ({"backfill": True} if e.backfill else {})
     )
 
 
@@ -140,6 +143,8 @@ def document(config: FleetConfig) -> dict[str, Any]:
         out["engine_contract"] = config.engine_contract.fields()
     if config.hardware is not None:
         out["hardware"] = config.hardware.fields()
+    if config.autoscaling is not None:
+        out["autoscaling"] = config.autoscaling.fields()
     return versioned(FLEET, out)
 
 

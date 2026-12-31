@@ -176,6 +176,16 @@ SETTING_VALUES: dict[str, str] = {
     "serving.max_connections": "1 or greater",
     "serving.queue_capacity": "0 or greater",
     "serving.queue_timeout_s": "0 or greater, and greater than 0 when using a queue",
+    "serving.priority_header": "Empty, or a lowercase HTTP header name",
+    "serving.priority_auth_env": "Empty, or an uppercase environment variable name",
+    "serving.p1_queue_capacity": "0 or greater",
+    "serving.p1_queue_timeout_s": "0 or greater, and greater than 0 when queueing P1 without "
+    "`queue_timeout_s`",
+    "serving.p1_max_pressure": "0 or greater",
+    "serving.p2_queue_capacity": "0 or greater",
+    "serving.p2_queue_timeout_s": "0 or greater, and greater than 0 when queueing P2 without "
+    "`queue_timeout_s`",
+    "serving.p2_max_pressure": "0 or greater, and at most `p1_max_pressure` when both are positive",
     "serving.max_attempts": "1 to 3",
     "serving.retry_base_s": "Greater than 0",
     "serving.retry_cap_s": "At least `retry_base_s`",
@@ -228,7 +238,14 @@ FILE_KEYS: dict[str, Key] = {
     "engine_contract": Key(
         "Object", "Engine build and model layout that every engine must attest. Optional."
     ),
-    "hardware": Key("Object", "Accelerator of each engine. Optional."),
+    "hardware": Key(
+        "Object",
+        "Accelerator shape shared by every engine in a homogeneous fleet. Optional.",
+    ),
+    "autoscaling": Key(
+        "Object",
+        "Capacity-weighted `P0` and `P1` fleet sizing policy. Optional.",
+    ),
     "engines[].iid": Key("Text, unique in the fleet", "Engine ID, such as `n1`. Required."),
     "engines[].url": Key(
         "`http://HOST:PORT`, or an endpoint that the environment resolves",
@@ -243,6 +260,16 @@ FILE_KEYS: dict[str, Key] = {
     "engines[].attestation_url": Key(
         "URL", "Attestation endpoint of the engine's sidecar. Empty when the engine has none."
     ),
+    "engines[].node": Key(
+        "Text",
+        "Node or host that runs the engine. When empty, the router uses the `url` host to spread "
+        "the opening split.",
+    ),
+    "engines[].backfill": Key(
+        "`true` or `false`",
+        "Designate the engine for background `P2` prefill traffic. When set on at least one "
+        "engine, `P2` prefill routes only to marked engines.",
+    ),
     "engines[].shared_device": Key(
         "Object", "Share of one GPU the engine uses in a group of engines on that GPU."
     ),
@@ -255,6 +282,40 @@ FILE_KEYS: dict[str, Key] = {
     ),
     "engines[].shared_device.gpu_memory_utilization": Key(
         "Greater than 0, at most 1", "Fraction of the GPU's memory that this engine takes."
+    ),
+    "engines[].hardware": Key(
+        "Object",
+        "Accelerator shape of this engine in a mixed-size fleet. Overrides top-level `hardware`.",
+    ),
+    "engines[].hardware.accelerator": Key(
+        "Text, not empty", "Accelerator product of this engine. Required."
+    ),
+    "engines[].hardware.accelerators_per_engine": Key(
+        "1 or greater", "Accelerators assigned to this engine. Required."
+    ),
+    "engines[].hardware.tensor_parallel": Key(
+        "1 to `accelerators_per_engine`", "Tensor-parallel size of this engine. Required."
+    ),
+    "engines[].hardware.data_parallel": Key(
+        "1 or greater",
+        "Data-parallel attention replicas of this engine. When above 1, `data_parallel * "
+        "tensor_parallel` must equal `accelerators_per_engine`.",
+        "`1`",
+    ),
+    "engines[].hardware.expert_parallel": Key(
+        "`true` or `false`",
+        "Enable expert-parallel sharding across all `data_parallel * tensor_parallel` ranks.",
+        "`false`",
+    ),
+    "engines[].hardware.dwdp": Key(
+        "`true` or `false`",
+        "Enable distributed weight data parallelism. Requires `expert_parallel: true`.",
+        "`false`",
+    ),
+    "engines[].hardware.dcp_size": Key(
+        "Positive divisor of `tensor_parallel`",
+        "Decode context-parallel degree shared across this engine's tensor-parallel ranks.",
+        "`1`",
     ),
     "slo.origin": Key(
         "`configured` or `derived`",
@@ -338,6 +399,27 @@ FILE_KEYS: dict[str, Key] = {
     "hardware.tensor_parallel": Key(
         "1 to `accelerators_per_engine`", "Tensor-parallel size of each engine. Required."
     ),
+    "hardware.data_parallel": Key(
+        "1 or greater",
+        "Data-parallel attention replicas per engine. When above 1, `data_parallel * "
+        "tensor_parallel` must equal `accelerators_per_engine`.",
+        "`1`",
+    ),
+    "hardware.expert_parallel": Key(
+        "`true` or `false`",
+        "Enable expert-parallel sharding across all `data_parallel * tensor_parallel` ranks.",
+        "`false`",
+    ),
+    "hardware.dwdp": Key(
+        "`true` or `false`",
+        "Enable distributed weight data parallelism. Requires `expert_parallel: true`.",
+        "`false`",
+    ),
+    "hardware.dcp_size": Key(
+        "Positive divisor of `tensor_parallel`",
+        "Decode context-parallel degree shared across each engine's tensor-parallel ranks.",
+        "`1`",
+    ),
     "engine_contract.engine_version": Key("Text", "Engine version. Required."),
     "engine_contract.image_digest": Key("`sha256:<hex>`", "Digest of the engine image."),
     "engine_contract.transfer_version": Key("Text", "Version of the KV transfer library."),
@@ -363,11 +445,82 @@ FILE_KEYS: dict[str, Key] = {
     "engine_contract.kv_role": Key("Text", "KV role of the connector."),
     "engine_contract.transfer_mode": Key("Text", "KV transfer mode."),
     "engine_contract.speculative_config": Key("Text", "Speculative decoding configuration."),
+    "engine_contract.speculative_cache_compatible": Key(
+        "`true`, `false` or `null`",
+        "True when the engine publishes complete KV cache events for every cache group under "
+        "`speculative_config`.",
+    ),
     "engine_contract.enforce_handshake_compat": Key(
         "`true`",
         "The connector's handshake compatibility check, which must stay on for a backend that "
         "attests it.",
         "`true` for a backend that attests it",
+    ),
+    "autoscaling.advisory": Key(
+        "`true` or `false`",
+        "Report engine count targets without changing fleet membership.",
+    ),
+    "autoscaling.min_engines": Key(
+        "0 or greater",
+        (
+            "Minimum total engines to retain. At 0, the role minimums and pinned engines "
+            "set the floor."
+        ),
+    ),
+    "autoscaling.max_engines": Key(
+        "0 or greater",
+        "Maximum total engines permitted. At 0, no upper ceiling limits target engine counts.",
+    ),
+    "autoscaling.target_utilization": Key(
+        "Greater than 0, at most 1",
+        (
+            "Target fraction of each swing engine's capacity used to size aggregate `P0` "
+            "and `P1` work."
+        ),
+    ),
+    "autoscaling.kv_headroom_ratio": Key(
+        "Greater than 0, at most 1",
+        (
+            "Maximum share of per-engine KV token capacity allowed before the policy requests "
+            "more swing engines."
+        ),
+    ),
+    "autoscaling.refusal_window_s": Key(
+        "Greater than 0",
+        "Lookback window in seconds for counting non-`P2` overload refusals.",
+    ),
+    "autoscaling.refusal_count_trigger": Key(
+        "1 or greater",
+        (
+            "Non-`P2` overload refusals in `autoscaling.refusal_window_s` that request one "
+            "extra swing engine."
+        ),
+    ),
+    "autoscaling.scale_up_cooldown_s": Key(
+        "0 or greater",
+        "Seconds the policy waits after a scale-up decision before requesting another scale-up.",
+    ),
+    "autoscaling.scale_down_cooldown_s": Key(
+        "0 or greater",
+        "Seconds the policy waits after a scaling change before requesting a scale-down.",
+    ),
+    "autoscaling.hysteresis_margin": Key(
+        "0 or greater, below 1",
+        (
+            "Margin subtracted from `autoscaling.target_utilization` and "
+            "`autoscaling.kv_headroom_ratio` before confirming a scale-down."
+        ),
+    ),
+    "autoscaling.scale_up_confirmations": Key(
+        "1 or greater",
+        "Consecutive control ticks above target capacity required before confirming a scale-up.",
+    ),
+    "autoscaling.scale_down_confirmations": Key(
+        "1 or greater",
+        (
+            "Consecutive control ticks below the downscale margin required before confirming "
+            "a scale-down."
+        ),
     ),
 }
 
@@ -858,6 +1011,15 @@ PAGES: tuple[Page, ...] = (
                 after="A positive `queue_capacity` requires a positive `queue_timeout_s`.",
             ),
             Section(
+                "Priority admission",
+                "settings:serving/priority_header,priority_auth_env,p1_queue_capacity,"
+                "p1_queue_timeout_s,p1_max_pressure,p2_queue_capacity,p2_queue_timeout_s,"
+                "p2_max_pressure",
+                after="Untagged requests default to `P0`. `P1` and `P2` queues never consume "
+                "`P0` queue capacity. `P2` waits whenever `P0` waiters are queued or pool "
+                "load exceeds `p2_max_pressure`.",
+            ),
+            Section(
                 "Retries",
                 "settings:serving/max_attempts,retry_base_s,retry_cap_s,retry_budget,"
                 "retry_replenish",
@@ -1027,6 +1189,13 @@ PAGES: tuple[Page, ...] = (
                 "allowance.",
             ),
             Section(
+                "`engines[].hardware`",
+                "file:engines[].hardware",
+                after="When top-level `hardware` is omitted on a mixed-size fleet, every engine "
+                "must set `hardware` with the same `accelerator` product. Each role-permitted "
+                "pair must satisfy the backend connector's tensor-parallel rules.",
+            ),
+            Section(
                 "`engine`",
                 "file:engine",
                 after="The connector must be one of the backend's, and the dialect the "
@@ -1038,6 +1207,12 @@ PAGES: tuple[Page, ...] = (
                 "`engine_contract`",
                 "file:engine_contract",
                 after="A field that the backend does not attest must stay unset.",
+            ),
+            Section(
+                "`autoscaling`",
+                "file:autoscaling",
+                after="Set `autoscaling` to size swing engines from aggregate `P0` and `P1` demand "
+                "while excluding `P2` arrivals, decode tokens, and refusals.",
             ),
             Section(
                 "Effective configuration",
@@ -1104,7 +1279,9 @@ PAGES: tuple[Page, ...] = (
             Section(
                 "Network policy",
                 "helm:networkPolicy",
-                before="`networkPolicy.enabled` renders the NetworkPolicy of the routers.",
+                before="`networkPolicy.enabled` renders `<release>-routers` for router ingress "
+                "and, unless `networkPolicy.engineEgress.enabled` is `false`, "
+                "`<release>-engines` for engine pod egress.",
             ),
             Section(
                 "Gateway",

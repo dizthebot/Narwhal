@@ -267,12 +267,19 @@ async def _takeover_problem(router: NarwhalRouter, report: handoff_state.Handoff
         return ""
     scheduler = router.scheduler
     live = {iid for iid in served if iid not in scheduler.ejected and iid not in scheduler.draining}
+    incremental = (
+        router.profiles.cloned_ids
+        if router.cfg.engine_contract is not None and router.profiles.cloned_ids
+        else ()
+    )
     try:
         calibration = await verify_calibration(
             router.cfg,
             engines=router.membership.specs,
             live=live,
             transport=router.lifecycle_transport,
+            builds=router.builds,
+            incremental_join_iids=incremental,
         )
     except Exception as exc:
         return f"first-token calibration check failed: {type(exc).__name__}: {exc}"

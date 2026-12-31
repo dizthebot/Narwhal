@@ -39,6 +39,7 @@ Versioned router and scheduler state snapshot.
 | `schema_version` | `1` | Contract version of the document. |
 | `journal_run` | string | Journal run ID (`run` field) for the current router process. |
 | `served` | integer | Number of requests that completed without error. |
+| `preempted` | integer | Number of lower-priority requests preempted to free seats for higher-priority traffic. |
 | `slo_met` | integer | Number of completed requests that met both the TTFT and TPOT targets. |
 | `offered` | integer | Completion requests received, including those rejected or refused before dispatch, apart from `admission.standby_refusals`. |
 | `unsized_offered` | integer | Number of requests that ended before prompt sizing completed. |
@@ -54,7 +55,7 @@ Versioned router and scheduler state snapshot.
 | `lifecycle` | object | Lifecycle state of the router, the active wave and every engine. |
 | `membership` | object | Membership generation and counts of join and leave outcomes. |
 | `admission` | object | Admission seats, queue depths, saturation and refusal counts. |
-| `outcome_reasons` | map of maps of integers | Requests counted by outcome, `failed`, `rejected`, `expired` or `refused`, and reason. Every reason the router defines appears, with 0 when it has not occurred. |
+| `outcome_reasons` | map of maps of integers | Requests counted by outcome, `failed`, `rejected`, `expired`, `refused`, or `preempted`, and reason. Every reason the router defines appears, with 0 when it has not occurred. |
 | `seats` | object | Mean prompt length and seat limits of each engine. |
 | `handoff` | map of objects | KV lease, renewal margin and handoff bound of each engine, by engine ID. |
 | `serving` | object | Requests held by the HTTP layer, attempt and retry counts, and token totals. |
@@ -87,6 +88,7 @@ Versioned router and scheduler state snapshot.
 | `breaker` | object | Failure streaks, verifications in progress, and counts of ejections, holds, probes and readmissions. |
 | `residency` | map of objects | Router prefix cache index view per engine, keyed by engine ID. |
 | `decode_floor` | object | Available decode engines against `controller.min_decode`, and the moves that restored it. |
+| `autoscaling` | object | Capacity-weighted `P0` and `P1` autoscaling targets and latest policy decision. |
 
 #### `control`
 
@@ -111,7 +113,7 @@ Role controller decision record and supporting demand measurements.
 | `at` | number | Router monotonic clock reading at the decision, in seconds. |
 | `prefill` | integer | Prefill engines in the proposed split. A hold reports the best-scoring adjacent split, or the current count if none was scored. Urgent holds before scoring report the current count plus or minus 1. |
 | `decode` | integer | Decode engines in the proposed split. A hold reports the best-scoring adjacent split, or the current count if none was scored. Urgent holds before scoring report the current count plus or minus 1. |
-| `by` | string | Caller: `reactive` for an evaluation, `decode_floor` or `floor_recovery` for a role floor restoration, or `opening` for the opening split. |
+| `by` | string | Caller: `reactive` for an evaluation, `decode_floor` or `floor_recovery` for a role floor restoration, `opening` for the opening split, or `scale_in_replacement` for a scale-in prefill replacement. |
 | `reason` | string | Reason the controller moved, held or blocked, such as `waiting for sustained demand`. |
 | `result` | string | `applied`, `held`, `blocked` or `advisory`. |
 | `applied` | boolean | True when `result` is `applied` and an engine changed role. |
@@ -308,8 +310,10 @@ Admission seats, queue depths, saturation, and refusal counts.
 | --- | --- | --- |
 | `inflight` | integer | Number of requests with an admission seat. |
 | `queued` | integer | Number of requests in the admission queue. |
-| `queue_capacity` | integer | Maximum size of the admission queue, from `serving.queue_capacity`. |
+| `queued_by_priority` | map of integers | Requests in the admission queue by priority class (`P0`, `P1`, `P2`). |
+| `queue_capacity` | integer | Maximum size of the `P0` admission queue, from `serving.queue_capacity`. |
 | `queue_high_water` | integer | Highest recorded depth of the admission queue. |
+| `priority_outcomes` | map of maps of integers | Request counts grouped by priority class (`P0`, `P1`, `P2`) and terminal outcome. |
 | `waiting_prefill` | integer | Number of requests waiting for a prefill seat. |
 | `waiting_decode` | integer | Number of requests waiting for a decode seat. |
 | `limit` | integer | In-flight limit: `--max-concurrent` of `narwhal-serve`, else `serving.max_connections`. |
@@ -360,7 +364,7 @@ Requests held by the HTTP layer, attempt and retry counts, and token totals.
 | Field | Type | Description |
 | --- | --- | --- |
 | `http_retained` | integer | Completion requests in the router, admitted or queued. |
-| `http_retained_limit` | integer | Completion requests the ingress accepts at most: the in-flight limit plus `serving.queue_capacity`. |
+| `http_retained_limit` | integer | Completion requests the ingress accepts at most: the in-flight limit plus `serving.queue_capacity`, `serving.p1_queue_capacity`, and `serving.p2_queue_capacity`. |
 | `http_retained_high_water` | integer | Maximum completion requests the router has retained at once. |
 | `prefill_attempts` | integer | Attempts started, retries included. Each attempt starts with its prefill leg. |
 | `decode_attempts` | integer | Decode legs started, retries included. |
@@ -542,7 +546,7 @@ Recorded engine role change.
 | `at` | number | Router monotonic clock reading at the role change, in seconds. |
 | `iid` | string | Engine ID. |
 | `to` | string | New role: `prefill` or `decode`. |
-| `by` | string | Caller: `reactive`, `decode_floor`, `floor_recovery` or `opening`. |
+| `by` | string | Caller: `reactive`, `decode_floor`, `floor_recovery`, `opening`, or `scale_in_replacement`. |
 | `prefill_inflight` | integer | Prefill requests on the engine at the change. |
 | `decode_inflight` | integer | Decode requests on the engine at the change. |
 | `drained_s` | number or null | Seconds until the work of the old role on the engine finished. Null until it does. |
@@ -688,7 +692,12 @@ Router prefix-cache residency view for one engine.
 | `epoch` | string or null | Epoch of the sidecar's residency index, which changes when the sidecar restarts. Null before the first snapshot, and after the router drops the view on a failed refresh, a missing attestation sidecar or an engine with no cache events. |
 | `sequence` | integer or null | Sequence number of the latest cache event batch in the view. Null before the first snapshot, after the router drops the view, and while the sidecar has applied no batch. |
 | `block_size` | integer or null | Tokens in one cache block of the engine. Null until the router reads it from a sidecar that has seen a stored block. |
-| `resident_blocks` | map of integers | Resident block identities, counted by cache group. |
+| `resident_blocks` | map of integers | Resident GPU block identities, counted by cache group. |
+| `host_known` | boolean | True when the engine's host-RAM prefix cache view is known. |
+| `host_reason` | string | Reason the sidecar or router gives for the host-RAM cache view state. |
+| `host_block_size` | integer or null | Tokens in one host-RAM cache block, or null until a host block is stored. |
+| `host_pool` | string or null | Shared host or rack KV pool identifier reported by the sidecar, or null. |
+| `host_resident_blocks` | map of integers | Resident host-RAM block identities, counted by cache group. |
 | `resyncs` | integer | Full snapshots read from the sidecar. |
 
 #### `decode_floor`
@@ -701,6 +710,54 @@ Decode engine floor status and restoration move count.
 | `live_decode` | integer | Decode engines available for placement. |
 | `below_floor` | boolean | True when `live_decode` is below `min_decode`. |
 | `restoration_moves` | integer | Prefill engines moved to decode to restore `min_decode`. |
+
+#### `autoscaling`
+
+Autoscaling configuration summary, current targets, demand totals, and decision history.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `enabled` | boolean | True when an `autoscaling` section is configured in the fleet file. |
+| `advisory` | boolean | True when autoscaling records targets without changing fleet membership. |
+| `min_engines` | integer | Configured minimum total engine count (`autoscaling.min_engines`). |
+| `max_engines` | integer | Configured maximum total engine count (`autoscaling.max_engines`), 0 for none. |
+| `target_utilization` | number | Target swing engine utilization fraction (`autoscaling.target_utilization`). |
+| `kv_headroom_ratio` | number | Decode KV headroom ceiling fraction (`autoscaling.kv_headroom_ratio`). |
+| `desired_swing` | integer | Latest target unpinned swing engine count. |
+| `active_swing` | integer | Current live unpinned swing engine count. |
+| `desired_total` | integer | Latest target total engine count including pinned engines. |
+| `active_total` | integer | Current live total engine count. |
+| `pinned_total` | integer | Current live pinned engine count. |
+| `p01_prefill_work` | number | Latest capacity-weighted `P0` and `P1` prefill work in engine equivalents. |
+| `p01_decode_work` | number | Latest capacity-weighted `P0` and `P1` decode work in engine equivalents. |
+| `p01_aggregate_work` | number | Latest combined `P0` and `P1` prefill and decode work in engine equivalents. |
+| `decode_kv_utilization` | number | Latest non-`P2` resident decode token share of effective decode KV capacity. |
+| `refusal_count` | integer | Current non-`P2` overload refusals inside `autoscaling.refusal_window_s`. |
+| `decisions` | map of integers | Autoscaling decision counts keyed by `<action>:<reason>`. |
+| `last_decision` | object or null | Most recent autoscaling decision record, or null before evaluation. |
+
+#### `autoscaling.last_decision`
+
+Latest capacity-weighted P0 and P1 autoscaling decision record.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `at` | number | Router monotonic clock reading at the decision, in seconds. |
+| `desired_swing` | integer | Target unpinned swing engine count. |
+| `active_swing` | integer | Live unpinned swing engines at the decision. |
+| `desired_total` | integer | Target total engine count including pinned engines. |
+| `active_total` | integer | Live total engines at the decision. |
+| `pinned_total` | integer | Live pinned engines excluded from swing sizing. |
+| `action` | `hold`, `scale_up` or `scale_down` | Autoscaling action: `hold`, `scale_up`, or `scale_down`. |
+| `reason` | string | Reason for the decision, such as `within_band`, `utilization`, `kv_headroom`, `refusal_pressure`, `evidence_open`, or `underutilized`. |
+| `advisory` | boolean | True when autoscaling reports targets without changing fleet size. |
+| `p01_prefill_work` | number | Capacity-weighted `P0` and `P1` prefill work in engine equivalents. |
+| `p01_decode_work` | number | Capacity-weighted `P0` and `P1` decode work in engine equivalents. |
+| `p01_aggregate_work` | number | Combined `P0` and `P1` prefill and decode work in engine equivalents. |
+| `decode_kv_utilization` | number | Non-`P2` resident decode token share of effective decode KV capacity. |
+| `refusal_count` | integer | Non-`P2` overload refusals counted inside `autoscaling.refusal_window_s`. |
+| `evidence_closed` | boolean | True when consolidation demand evidence permitted scale-down checks. |
+| `cooldown_remaining_s` | number | Remaining cooldown seconds blocking a scaling transition. |
 
 | Outcome | Status | Error type |
 | --- | :---: | --- |

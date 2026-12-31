@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 from ..backends import load as load_backend
 from ..contracts import FLEET, ContractVersionError, validate_document
+from ..scheduling.autoscaling import AutoscalingConfig
 from ..scheduling.control import SLO, Thresholds
 from ..serving.policy import ServingPolicy
 from ..types import Role
@@ -37,6 +38,7 @@ def _defaults(model: type) -> dict[str, Any]:
 
 _SLO = _defaults(SLO)
 _THRESHOLDS = _defaults(Thresholds)
+_AUTOSCALING = _defaults(AutoscalingConfig)
 _PROFILE_VALIDATION = _defaults(ProfileValidationPolicy)
 _CONTRACT = _defaults(EngineContract)
 _FLEET = _defaults(FleetConfig)
@@ -78,6 +80,7 @@ def load(path: str | Path) -> FleetConfig:
         )
     )
     hardware = _read_hardware(problems, raw.get("hardware"))
+    autoscaling = _read_autoscaling(problems, raw.get("autoscaling"))
     engine_contract = _read_contract(problems, raw.get("engine_contract"), sections["engine"])
     calibration_path = _read_str(
         problems,
@@ -100,6 +103,7 @@ def load(path: str | Path) -> FleetConfig:
         attestation_key_path=Path(key_path) if key_path else None,
         engine_contract=engine_contract,
         hardware=hardware,
+        autoscaling=autoscaling,
         profile_validation=profile_validation,
         **early,
         **_read_fleet_fields(problems, sections, _FLEET_FIELDS),
@@ -194,23 +198,46 @@ def _read_serving(problems: list[str], raw: dict) -> ServingPolicy:
     return serving
 
 
-def _read_hardware(problems: list[str], raw: object) -> HardwareSpec | None:
+def _read_hardware(
+    problems: list[str], raw: object, prefix: str = "hardware"
+) -> HardwareSpec | None:
     if raw is None:
         return None
     if not isinstance(raw, dict):
-        problems.append("hardware must be an object")
+        problems.append(f"{prefix} must be an object")
         return None
-    _check_unknown(problems, "hardware", raw, _HARDWARE_KEYS)
+    _check_unknown(problems, prefix, raw, _HARDWARE_KEYS)
     accelerator = raw.get("accelerator")
     if not isinstance(accelerator, str):
-        problems.append("hardware.accelerator must be a string")
+        problems.append(f"{prefix}.accelerator must be a string")
         accelerator = ""
     return HardwareSpec(
         accelerator=accelerator,
         accelerators_per_engine=_read_int(
-            problems, "hardware.accelerators_per_engine", raw.get("accelerators_per_engine")
+            problems, f"{prefix}.accelerators_per_engine", raw.get("accelerators_per_engine")
         ),
-        tensor_parallel=_read_int(problems, "hardware.tensor_parallel", raw.get("tensor_parallel")),
+        tensor_parallel=_read_int(
+            problems, f"{prefix}.tensor_parallel", raw.get("tensor_parallel")
+        ),
+        data_parallel=_read_int(problems, f"{prefix}.data_parallel", raw.get("data_parallel", 1)),
+        expert_parallel=_read_bool(
+            problems, f"{prefix}.expert_parallel", raw.get("expert_parallel", False)
+        ),
+        dwdp=_read_bool(problems, f"{prefix}.dwdp", raw.get("dwdp", False)),
+        dcp_size=_read_int(problems, f"{prefix}.dcp_size", raw.get("dcp_size", 1)),
+    )
+
+
+def _read_autoscaling(problems: list[str], raw: object) -> AutoscalingConfig | None:
+    """Parse the optional `autoscaling` section from a raw fleet mapping."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        problems.append("autoscaling must be an object")
+        return None
+    _check_unknown(problems, "autoscaling", raw, _AUTOSCALING_KEYS)
+    return AutoscalingConfig(
+        **_read_fields(problems, "autoscaling", raw, _AUTOSCALING_READS, _AUTOSCALING)
     )
 
 
@@ -231,7 +258,7 @@ def _read_contract(
         if handshake_raw is None and not handshake_checked
         else _read_bool(problems, "engine_contract.enforce_handshake_compat", handshake_raw)
     )
-    for name in CONTRACT_LAYOUT_FLAGS:
+    for name in (*CONTRACT_LAYOUT_FLAGS, "speculative_cache_compatible"):
         value = raw.get(name)
         if value is not None and not isinstance(value, bool):
             problems.append(f"engine_contract.{name} must be a boolean or null")
@@ -240,6 +267,7 @@ def _read_contract(
         **_read_fields(problems, "engine_contract", raw, _CONTRACT_READS, defaults),
         cross_layers_blocks=raw.get("cross_layers_blocks"),
         hybrid_kv_cache_manager=raw.get("hybrid_kv_cache_manager"),
+        speculative_cache_compatible=raw.get("speculative_cache_compatible"),
         enforce_handshake_compat=handshake,
     )
 
@@ -283,10 +311,21 @@ _KNOWN_KEYS = {
     "profiles",
     "engine_contract",
     "hardware",
+    "autoscaling",
 }
 
 _SLO_KEYS = {"ttft_s", "tpot_s", "router_overhead_s", "origin"}
-_ENGINE_SPEC_KEYS = {"iid", "url", "role", "pin", "attestation_url", "shared_device"}
+_ENGINE_SPEC_KEYS = {
+    "iid",
+    "url",
+    "role",
+    "pin",
+    "attestation_url",
+    "shared_device",
+    "node",
+    "hardware",
+    "backfill",
+}
 _SHARED_DEVICE_KEYS = {"group", "gpu_uuid", "device_allowance", "gpu_memory_utilization"}
 
 
@@ -315,6 +354,10 @@ def _read_engine(
     if not isinstance(pin, bool):
         problems.append(f"{label}.pin must be a boolean")
         return None
+    backfill = e.get("backfill", _ENGINE["backfill"])
+    if not isinstance(backfill, bool):
+        problems.append(f"{label}.backfill must be a boolean")
+        return None
     iid = _read_name(problems, f"{label}.iid", e["iid"])
     url = _read_endpoint(problems, f"{label}.url", e["url"], ("http",))
     attestation = e.get("attestation_url", _ENGINE["attestation_url"])
@@ -324,6 +367,11 @@ def _read_engine(
     except ValueError:
         problems.append(f"{label}.role must be 'prefill' or 'decode', got {role_name!r}")
         role = Role.DECODE
+    node = _read_str(problems, f"{label}.node", e.get("node", _ENGINE["node"]))
+    if node and (
+        node != node.strip() or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in node)
+    ):
+        problems.append(f"{label}.node must not contain whitespace or control characters")
     return EngineSpec(
         iid=iid,
         url=url.rstrip("/"),
@@ -335,6 +383,9 @@ def _read_engine(
             else ""
         ),
         shared_device=_read_shared_device(problems, label, e.get("shared_device")),
+        node=node,
+        hardware=_read_hardware(problems, e.get("hardware"), f"{label}.hardware"),
+        backfill=backfill,
     )
 
 
@@ -431,9 +482,18 @@ _PROFILE_KEYS = {"path", "max_decode_fit_mape", "max_decode_cv_mape"}
 
 
 _ENGINE_CONTRACT_KEYS = {f.name for f in fields(EngineContract)}
+_AUTOSCALING_KEYS = {f.name for f in fields(AutoscalingConfig)}
 
 
-_HARDWARE_KEYS = {"accelerator", "accelerators_per_engine", "tensor_parallel"}
+_HARDWARE_KEYS = {
+    "accelerator",
+    "accelerators_per_engine",
+    "tensor_parallel",
+    "data_parallel",
+    "expert_parallel",
+    "dwdp",
+    "dcp_size",
+}
 
 
 def _contract_connector(engine_raw: dict[str, Any]) -> str:
@@ -550,6 +610,20 @@ _PROFILE_VALIDATION_READS: dict[str, Reader] = {
     "max_decode_fit_mape": _read_float,
     "max_decode_cv_mape": _read_float,
 }
+_AUTOSCALING_READS: dict[str, Reader] = {
+    "advisory": _read_bool,
+    "min_engines": _read_int,
+    "max_engines": _read_int,
+    "target_utilization": _read_float,
+    "kv_headroom_ratio": _read_float,
+    "refusal_window_s": _read_float,
+    "refusal_count_trigger": _read_int,
+    "scale_up_cooldown_s": _read_float,
+    "scale_down_cooldown_s": _read_float,
+    "hysteresis_margin": _read_float,
+    "scale_up_confirmations": _read_int,
+    "scale_down_confirmations": _read_int,
+}
 _CONTRACT_READS: dict[str, Reader] = {
     "engine_version": _read_str,
     "image_digest": _read_str,
@@ -642,10 +716,12 @@ def section_keys() -> dict[str, frozenset[str]]:
         "": frozenset(_KNOWN_KEYS),
         "engines[]": frozenset(_ENGINE_SPEC_KEYS),
         "engines[].shared_device": frozenset(_SHARED_DEVICE_KEYS),
+        "engines[].hardware": frozenset(_HARDWARE_KEYS),
         "slo": frozenset(_SLO_KEYS),
         **{name: frozenset(keys) for name, keys in _SECTION_KEYS.items()},
         "controller.thresholds": frozenset(_THRESHOLD_KEYS),
         **{name: frozenset(keys) for name, (_, _, keys) in _NESTED_SECTIONS.items()},
         "engine_contract": frozenset(_ENGINE_CONTRACT_KEYS),
         "hardware": frozenset(_HARDWARE_KEYS),
+        "autoscaling": frozenset(_AUTOSCALING_KEYS),
     }

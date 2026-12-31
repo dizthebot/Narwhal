@@ -11,6 +11,7 @@ from pathlib import Path
 from ..backends import DEFAULT_BACKEND
 from ..backends import load as load_backend
 from ..contracts import canonical_digest
+from ..scheduling.autoscaling import AutoscalingConfig
 from ..scheduling.control import SLO, Thresholds
 from ..serving.policy import ServingPolicy
 from ..types import Role
@@ -18,7 +19,7 @@ from ..types import Role
 
 @dataclass(frozen=True)
 class EngineSpec:
-    """Fleet engine entry with ID, URL, initial role, pin flag, and attestation endpoint."""
+    """Fleet engine entry with ID, URL, role, pin, attestation endpoint, node, and hardware."""
 
     iid: str
     url: str
@@ -26,6 +27,9 @@ class EngineSpec:
     pin: bool = False
     attestation_url: str = ""
     shared_device: SharedDeviceAllocation | None = None
+    node: str = ""
+    hardware: HardwareSpec | None = None
+    backfill: bool = False
 
 
 @dataclass(frozen=True)
@@ -59,6 +63,7 @@ class EngineContract:
     kv_role: str = ""
     transfer_mode: str = ""
     speculative_config: str = ""
+    speculative_cache_compatible: bool | None = None
     enforce_handshake_compat: bool | None = True
 
     def fields(self) -> dict[str, str | int | bool | None]:
@@ -67,7 +72,10 @@ class EngineContract:
 
     def fingerprint(self) -> str:
         """Return a 16-hex-character digest of the contract fields."""
-        return canonical_digest(self.fields())[7:23]
+        data = self.fields()
+        if data.get("speculative_cache_compatible") is None:
+            data.pop("speculative_cache_compatible", None)
+        return canonical_digest(data)[7:23]
 
     def missing(self, attested: Collection[str] | None = None) -> list[str]:
         """Return sorted names of unset optional fields attested by the backend."""
@@ -119,19 +127,37 @@ def checks_handshake(attested: Collection[str] | None) -> bool:
 
 @dataclass(frozen=True)
 class HardwareSpec:
-    """Accelerator model, per-engine accelerator count, and tensor-parallel degree."""
+    """Accelerator model, per-engine accelerator count, and parallel layout degrees."""
 
     accelerator: str
     accelerators_per_engine: int
     tensor_parallel: int
+    data_parallel: int = 1
+    expert_parallel: bool = False
+    dwdp: bool = False
+    dcp_size: int = 1
 
-    def fields(self) -> dict[str, str | int]:
+    @property
+    def parallel_ranks(self) -> int:
+        """Total parallel ranks per engine (`data_parallel * tensor_parallel`)."""
+        return self.data_parallel * self.tensor_parallel
+
+    def fields(self) -> dict[str, str | int | bool]:
         """Return hardware specification fields as a dictionary."""
-        return {
+        out: dict[str, str | int | bool] = {
             "accelerator": self.accelerator,
             "accelerators_per_engine": self.accelerators_per_engine,
             "tensor_parallel": self.tensor_parallel,
         }
+        if self.data_parallel != 1:
+            out["data_parallel"] = self.data_parallel
+        if self.expert_parallel:
+            out["expert_parallel"] = True
+        if self.dwdp:
+            out["dwdp"] = True
+        if self.dcp_size != 1:
+            out["dcp_size"] = self.dcp_size
+        return out
 
 
 @dataclass(frozen=True)
@@ -224,6 +250,7 @@ class FleetConfig:
     dialect: str = ""
     engine_contract: EngineContract | None = None
     hardware: HardwareSpec | None = None
+    autoscaling: AutoscalingConfig | None = None
     profile_validation: ProfileValidationPolicy = field(default_factory=ProfileValidationPolicy)
     source_sha256: str = field(default="", compare=False, repr=False)
 
@@ -251,6 +278,16 @@ class FleetConfig:
         if self.engine_contract is None:
             return None
         return self.engine_contract.missing(self.attested_fields())
+
+    def engine_hardware(self, engine: EngineSpec | str) -> HardwareSpec | None:
+        """Return hardware metadata for `engine`, falling back to fleet-level `hardware`."""
+        if isinstance(engine, str):
+            spec = next((item for item in self.engines if item.iid == engine), None)
+            if spec is None:
+                return self.hardware
+        else:
+            spec = engine
+        return spec.hardware if spec.hardware is not None else self.hardware
 
     @staticmethod
     def load(path: str | Path) -> FleetConfig:

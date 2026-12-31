@@ -55,7 +55,8 @@ The `discover` stage writes [`engines`](#engines) and [`hardware`](#hardware) fr
 | `recovery` | | Object | Ejection and readmission: [Engine recovery](recovery.md). |
 | `profiles` | | Object | Profile store and permitted fit errors. |
 | `engine_contract` | | Object | Engine build and model layout that every engine must attest. Optional. |
-| `hardware` | | Object | Accelerator of each engine. Optional. |
+| `hardware` | | Object | Accelerator shape shared by every engine in a homogeneous fleet. Optional. |
+| `autoscaling` | | Object | Capacity-weighted `P0` and `P1` fleet sizing policy. Optional. |
 
 The reader rejects an unknown key at every level, so that a typo cannot fall back to a default. A key that starts with `_` is ignored.
 
@@ -68,7 +69,10 @@ The reader rejects an unknown key at every level, so that a typo cannot fall bac
 | `engines[].role` | `"decode"` | `prefill` or `decode` | Initial role of the engine. |
 | `engines[].pin` | `false` | `true` or `false` | Keep the engine in its initial role. A connector that fixes engine roles needs it on every engine. |
 | `engines[].attestation_url` | `""` | URL | Attestation endpoint of the engine's sidecar. Empty when the engine has none. |
+| `engines[].node` | `""` | Text | Node or host that runs the engine. When empty, the router uses the `url` host to spread the opening split. |
+| `engines[].backfill` | `false` | `true` or `false` | Designate the engine for background `P2` prefill traffic. When set on at least one engine, `P2` prefill routes only to marked engines. |
 | `engines[].shared_device` | | Object | Share of one GPU the engine uses in a group of engines on that GPU. |
+| `engines[].hardware` | | Object | Accelerator shape of this engine in a mixed-size fleet. Overrides top-level `hardware`. |
 
 ## `engines[].shared_device`
 
@@ -80,6 +84,20 @@ The reader rejects an unknown key at every level, so that a typo cannot fall bac
 | `engines[].shared_device.gpu_memory_utilization` | | Greater than 0, at most 1 | Fraction of the GPU's memory that this engine takes. |
 
 A group has 2 to 8 engines with the same `gpu_uuid` and `device_allowance`, whose `gpu_memory_utilization` adds up to at most the allowance.
+
+## `engines[].hardware`
+
+| Key | Default | Values | Meaning |
+| --- | --- | --- | --- |
+| `engines[].hardware.accelerator` | | Text, not empty | Accelerator product of this engine. Required. |
+| `engines[].hardware.accelerators_per_engine` | | 1 or greater | Accelerators assigned to this engine. Required. |
+| `engines[].hardware.tensor_parallel` | | 1 to `accelerators_per_engine` | Tensor-parallel size of this engine. Required. |
+| `engines[].hardware.data_parallel` | `1` | 1 or greater | Data-parallel attention replicas of this engine. When above 1, `data_parallel * tensor_parallel` must equal `accelerators_per_engine`. |
+| `engines[].hardware.expert_parallel` | `false` | `true` or `false` | Enable expert-parallel sharding across all `data_parallel * tensor_parallel` ranks. |
+| `engines[].hardware.dwdp` | `false` | `true` or `false` | Enable distributed weight data parallelism. Requires `expert_parallel: true`. |
+| `engines[].hardware.dcp_size` | `1` | Positive divisor of `tensor_parallel` | Decode context-parallel degree shared across this engine's tensor-parallel ranks. |
+
+When top-level `hardware` is omitted on a mixed-size fleet, every engine must set `hardware` with the same `accelerator` product. Each role-permitted pair must satisfy the backend connector's tensor-parallel rules.
 
 ## `engine`
 
@@ -118,6 +136,10 @@ The connector must be one of the backend's, and the dialect the backend's own. A
 | `hardware.accelerator` | | Text, not empty | Accelerator product of each engine. Required. |
 | `hardware.accelerators_per_engine` | | 1 or greater | Accelerators of each engine. Required. |
 | `hardware.tensor_parallel` | | 1 to `accelerators_per_engine` | Tensor-parallel size of each engine. Required. |
+| `hardware.data_parallel` | `1` | 1 or greater | Data-parallel attention replicas per engine. When above 1, `data_parallel * tensor_parallel` must equal `accelerators_per_engine`. |
+| `hardware.expert_parallel` | `false` | `true` or `false` | Enable expert-parallel sharding across all `data_parallel * tensor_parallel` ranks. |
+| `hardware.dwdp` | `false` | `true` or `false` | Enable distributed weight data parallelism. Requires `expert_parallel: true`. |
+| `hardware.dcp_size` | `1` | Positive divisor of `tensor_parallel` | Decode context-parallel degree shared across each engine's tensor-parallel ranks. |
 
 ## `engine_contract`
 
@@ -140,9 +162,29 @@ The connector must be one of the backend's, and the dialect the backend's own. A
 | `engine_contract.kv_role` | `""` | Text | KV role of the connector. |
 | `engine_contract.transfer_mode` | `""` | Text | KV transfer mode. |
 | `engine_contract.speculative_config` | `""` | Text | Speculative decoding configuration. |
+| `engine_contract.speculative_cache_compatible` | | `true`, `false` or `null` | True when the engine publishes complete KV cache events for every cache group under `speculative_config`. |
 | `engine_contract.enforce_handshake_compat` | `true` for a backend that attests it | `true` | The connector's handshake compatibility check, which must stay on for a backend that attests it. |
 
 A field that the backend does not attest must stay unset.
+
+## `autoscaling`
+
+| Key | Default | Values | Meaning |
+| --- | --- | --- | --- |
+| `autoscaling.advisory` | `true` | `true` or `false` | Report engine count targets without changing fleet membership. |
+| `autoscaling.min_engines` | `0` | 0 or greater | Minimum total engines to retain. At 0, the role minimums and pinned engines set the floor. |
+| `autoscaling.max_engines` | `0` | 0 or greater | Maximum total engines permitted. At 0, no upper ceiling limits target engine counts. |
+| `autoscaling.target_utilization` | `0.75` | Greater than 0, at most 1 | Target fraction of each swing engine's capacity used to size aggregate `P0` and `P1` work. |
+| `autoscaling.kv_headroom_ratio` | `0.8` | Greater than 0, at most 1 | Maximum share of per-engine KV token capacity allowed before the policy requests more swing engines. |
+| `autoscaling.refusal_window_s` | `30.0` | Greater than 0 | Lookback window in seconds for counting non-`P2` overload refusals. |
+| `autoscaling.refusal_count_trigger` | `1` | 1 or greater | Non-`P2` overload refusals in `autoscaling.refusal_window_s` that request one extra swing engine. |
+| `autoscaling.scale_up_cooldown_s` | `30.0` | 0 or greater | Seconds the policy waits after a scale-up decision before requesting another scale-up. |
+| `autoscaling.scale_down_cooldown_s` | `120.0` | 0 or greater | Seconds the policy waits after a scaling change before requesting a scale-down. |
+| `autoscaling.hysteresis_margin` | `0.1` | 0 or greater, below 1 | Margin subtracted from `autoscaling.target_utilization` and `autoscaling.kv_headroom_ratio` before confirming a scale-down. |
+| `autoscaling.scale_up_confirmations` | `2` | 1 or greater | Consecutive control ticks above target capacity required before confirming a scale-up. |
+| `autoscaling.scale_down_confirmations` | `3` | 1 or greater | Consecutive control ticks below the downscale margin required before confirming a scale-down. |
+
+Set `autoscaling` to size swing engines from aggregate `P0` and `P1` demand while excluding `P2` arrivals, decode tokens, and refusals.
 
 ## Effective configuration
 

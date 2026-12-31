@@ -23,7 +23,9 @@ class SglangDialect(EngineDialect):
         "chat_template_kwargs",
         "add_generation_prompt",
         "add_special_tokens",
+        "reasoning_effort",
     )
+    cacheable_render_fields = ("reasoning_effort",)
     decode_reserved_tokens = 512
     reports_output_tokens = True
     role_chunk_with_output = True
@@ -43,6 +45,11 @@ class SglangDialect(EngineDialect):
     def token_id_fields(self) -> dict[str, Any]:
         """Return request body fields that enable token ID output."""
         return {"return_token_ids": True}
+
+    def backfill_cache_fields(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Return a `cache_salt` isolating background `P2` prefixes from `P0` radix entries."""
+        salt = body.get("cache_salt")
+        return {} if isinstance(salt, str) and salt else {"cache_salt": "narwhal-p2-backfill"}
 
     def stream_refused_fields(self, endpoint: str) -> tuple[str, ...]:
         """Return request fields that SGLang rejects on streaming chat completions."""

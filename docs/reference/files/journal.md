@@ -74,6 +74,7 @@ Fields ending in `_s` measure time in seconds. `arrived` and `attempt_failures[]
 | --- | --- | --- |
 | `rid` | string | Router-assigned request ID (UUID). |
 | `client_rid` | string or null | Client `x-request-id` request header value. |
+| `priority` | string | Admission priority class assigned to the request: `P0`, `P1`, or `P2`. |
 | `arrived` | float | Monotonic arrival timestamp. |
 | `input_len` | integer | Prompt length in tokens from `input_len_source`, or `0` if the request ended before prompt sizing. |
 | `input_sized` | boolean | True when the router sized the prompt. |
@@ -114,10 +115,13 @@ The router adds these fields when they apply:
 
 | Field | Type | Condition |
 | --- | --- | --- |
+| `host_cached_tokens` | object | Host-RAM prefix tokens accessible per engine. Present when any engine reports a host-tier hit. |
 | `refused`, `rejected`, or `expired` | `true` | `terminal` has the matching value. |
 | `cancelled` | `true` | `terminal` is `cancelled`. |
+| `preempted` | `true` | `terminal` is `preempted`. |
+| `outcome` | string | `terminal` is `preempted`. Set to `preempted`. |
 | `cancelled_phase` | string | `terminal` is `cancelled`. Request phase when the client disconnected. |
-| `refused_cause` | string | Admission refused the request: `prompt`, `queue`, `aggregate_unpriced`, or `decode`. |
+| `refused_cause` | string | Admission refused the request: `prompt`, `queue`, `aggregate_unpriced`, `decode`, or `priority_pressure`. |
 | `readiness_reason` | string | The router rejected the request with HTTP 503 while not ready. Holds the HTTP 503 `reason`, which can differ from `/ready` (for example, `standby: the primary router is serving` or `engine identity validation pending` while `/ready` reports `shadowing`). |
 | `standby_refusal` | `true` | A router configured to retry refusals on its peer rejected the request before counting it as offered. |
 
@@ -126,6 +130,7 @@ The router adds these fields when they apply:
 | `terminal` | Meaning |
 | --- | --- |
 | `completed` | The request finished generating output. |
+| `preempted` | The router intentionally preempted a `P2` decode stream to free capacity for `P0` traffic. |
 | `failed` | Execution failed after the router accepted the request. |
 | `refused` | Admission refused the request with HTTP 429 or 400. |
 | `rejected` | The router rejected the request because its in-flight limit was full, it was saturated, or it was not ready. |
@@ -176,7 +181,8 @@ For retry eligibility rules, see [Admission and retries](../../concepts/admissio
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `placed_iid` | string | Engine chosen for prefill placement. |
-| `placed_cached_tokens` | integer | Prompt tokens resident on `placed_iid`. |
+| `placed_cached_tokens` | integer | Prompt tokens resident in GPU memory on `placed_iid`. |
+| `placed_host_cached_tokens` | integer | Prompt tokens resident in host RAM accessible to `placed_iid`. Present when any engine reports a host-tier hit. |
 | `evidence_sequence` | integer or null | Residency evidence sequence number used for placement. |
 | `predicted_prefill_s` | float | Predicted prefill time with the resident prefix, multiplied by `prefill_correction`. |
 | `cold_prefill_s` | float | Predicted prefill time without the resident prefix, multiplied by `prefill_correction`. |

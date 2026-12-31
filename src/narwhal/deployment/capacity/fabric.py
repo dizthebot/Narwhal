@@ -21,7 +21,8 @@ from narwhal.contracts import canonical_digest
 from narwhal.files import digest as file_digest
 from narwhal.files import write_private
 
-from ..launch_engine.backend import cache_capture, launcher, transfer_measurement
+from ...engines.connector import EngineShape
+from ..launch_engine.backend import cache_capture, engine_backend, launcher, transfer_measurement
 from ..pipeline import deployment_status
 from ..pipeline.commands import Shell
 from ..remote import source_env
@@ -122,6 +123,12 @@ class Engine:
     cache_inputs: Mapping[str, Any]
     captures_cache: bool
     measures_transfer: bool
+    data_parallel: int = 1
+
+    @property
+    def parallel_ranks(self) -> int:
+        """Total parallel ranks per engine (`data_parallel * tensor_parallel`)."""
+        return self.data_parallel * self.tensor_parallel
 
 
 @dataclass(frozen=True)
@@ -203,13 +210,13 @@ class Fabric:
                         f"{sample.destination.transport}, so KV between them would leave the "
                         "configured transport; give both one transfer.transport"
                     )
-                sizes = {self.engines[role].tensor_parallel for role in sample.source_roles}
+                sizes = {self.engines[role].parallel_ranks for role in sample.source_roles}
                 if sample.source.rdma is None and len(sizes) > 1:
                     raise ValueError(
                         f"{name}: {', '.join(sample.source_roles)} share one TCP fabric "
-                        f"endpoint on {source.id} but differ in tensor parallel size "
+                        f"endpoint on {source.id} but differ in parallel rank count "
                         f"({', '.join(str(size) for size in sorted(sizes))}), so one sample "
-                        "cannot qualify them; give the engines on one host one TP size"
+                        "cannot qualify them; give the engines on one host one parallel rank count"
                     )
                 samples.append(sample)
             edges.append(Edge(source, destination, tuple(samples)))
@@ -301,12 +308,20 @@ def read_engines(hosts: Sequence[Host], run: Path) -> dict[str, Engine]:
             if not address or not interface:
                 raise ValueError(f"{role}: its role environment lacks a fabric address")
             transfer = launch["transfer"]
-            inputs = {
+            inputs: dict[str, Any] = {
                 "image": role_env.get("NARWHAL_ENGINE_IMAGE", ""),
                 "model_config_sha256": role_env.get("NARWHAL_MODEL_CONFIG_SHA256", ""),
                 **{name: launch[name] for name in CACHE_INPUTS},
                 "transport": transfer["transport"],
             }
+            for key, default in (
+                ("data_parallel_size", 1),
+                ("expert_parallel", False),
+                ("dwdp", False),
+                ("dcp_size", 1),
+            ):
+                if launch.get(key, default) != default:
+                    inputs[key] = launch[key]
             engine = launcher(launch.get("runtime", {}).get("backend"))
             engines[role] = Engine(
                 role,
@@ -319,6 +334,7 @@ def read_engines(hosts: Sequence[Host], run: Path) -> dict[str, Engine]:
                 inputs,
                 cache_capture(engine) is not None,
                 transfer_measurement(engine) is not None,
+                launch.get("data_parallel_size", 1),
             )
     return engines
 
@@ -425,8 +441,37 @@ def load(
     return fabric
 
 
+def _compatible_transfer_peer(source: Engine, peer: Engine) -> bool:
+    """Return True when `peer` can receive a measured KV handoff from `source`."""
+    if peer.role == source.role:
+        return False
+    for key in ("image", "model_config_sha256", "accelerator", "gpu_visibility_env", "transport"):
+        if source.cache_inputs.get(key) != peer.cache_inputs.get(key):
+            return False
+    src_runtime = source.cache_inputs.get("runtime") or {}
+    dst_runtime = peer.cache_inputs.get("runtime") or {}
+    for key in ("backend", "connector", "model_dtype", "kv_cache_dtype"):
+        if src_runtime.get(key) != dst_runtime.get(key):
+            return False
+    try:
+        backend = engine_backend(src_runtime.get("backend"))
+        connector = src_runtime.get("connector") or backend.default_connector
+        kv = backend.connector(connector)
+    except ValueError:
+        return False
+    src_block = src_runtime.get("block_size")
+    dst_block = dst_runtime.get("block_size")
+    return (
+        kv.transfer_pair_problem(
+            EngineShape(source.tensor_parallel, src_block if type(src_block) is int else None),
+            EngineShape(peer.tensor_parallel, dst_block if type(dst_block) is int else None),
+        )
+        is None
+    )
+
+
 def decode_peers(engines: Mapping[str, Engine]) -> dict[str, str]:
-    """Assign a matching idle decode peer to each engine that measures KV handoffs."""
+    """Assign a compatible idle decode peer to each engine that measures KV handoffs."""
     measuring = sorted(
         (engine for engine in engines.values() if engine.measures_transfer),
         key=lambda engine: node_number(engine.role),
@@ -434,13 +479,17 @@ def decode_peers(engines: Mapping[str, Engine]) -> dict[str, str]:
     peers = {}
     for engine in measuring:
         alike = [other.role for other in measuring if other.cache_inputs == engine.cache_inputs]
-        if len(alike) == 1:
+        if len(alike) > 1:
+            peers[engine.role] = alike[(alike.index(engine.role) + 1) % len(alike)]
+            continue
+        compatible = [other.role for other in measuring if _compatible_transfer_peer(engine, other)]
+        if not compatible:
             raise ValueError(
                 f"{engine.role}: its backend sizes the fabric budget from handoffs to another "
-                "idle engine with the same image, model configuration, accelerator, TP size, "
+                "idle engine with compatible image, model configuration, accelerator, TP size, "
                 "GPU visibility, runtime and transport, and no other engine matches it"
             )
-        peers[engine.role] = alike[(alike.index(engine.role) + 1) % len(alike)]
+        peers[engine.role] = compatible[0]
     return peers
 
 
@@ -489,20 +538,23 @@ def measure_transfer(
             f"{role}: the role environments lack the engine URL of {role} or {peer.role}"
         )
     scratch = f"runs/fabric/{uuid.uuid4().hex}"
-    command = shlex.join(
-        [
-            "--prefill",
-            prefill,
-            "--decode",
-            decode,
-            "--bootstrap-host",
-            engine.endpoint.address,
-            "--prompt-tokens",
-            str(prompt_tokens),
-            "--out-dir",
-            scratch,
-        ]
-    )
+    args = [
+        "--prefill",
+        prefill,
+        "--decode",
+        decode,
+        "--bootstrap-host",
+        engine.endpoint.address,
+        "--prompt-tokens",
+        str(prompt_tokens),
+        "--out-dir",
+        scratch,
+    ]
+    src_mem = (engine.cache_inputs.get("runtime") or {}).get("decode_cuda_graph_memory_gb")
+    peer_mem = (peer.cache_inputs.get("runtime") or {}).get("decode_cuda_graph_memory_gb")
+    if peer_mem != src_mem:
+        args.extend(["--decode-cuda-graph-memory-gb", str(peer_mem if peer_mem is not None else 0)])
+    command = shlex.join(args)
     script = (
         _prelude(remote_dir)
         + f"""{source_env(role)}
@@ -778,9 +830,9 @@ def _route(
 
 def _test_parameters(fabric: Fabric, sample: Sample, gids: Sequence[str]) -> dict[str, Any]:
     if sample.source.rdma is None or sample.destination.rdma is None:
-        streams = {fabric.engines[role].tensor_parallel for role in sample.source_roles}
+        streams = {fabric.engines[role].parallel_ranks for role in sample.source_roles}
         if len(streams) != 1:
-            raise ValueError(f"{sample.name}: the source roles differ in tensor parallel size")
+            raise ValueError(f"{sample.name}: the source roles differ in parallel rank count")
         return {
             "port": fabric.test_port,
             "parallel": streams.pop(),
@@ -884,7 +936,7 @@ def _client_argv(fabric: Fabric, sample: Sample) -> tuple[list[str], list[str]]:
     source, destination = sample.source, sample.destination
     port = str(fabric.test_port)
     if source.rdma is None or destination.rdma is None:
-        streams = str(fabric.engines[sample.source_roles[0]].tensor_parallel)
+        streams = str(fabric.engines[sample.source_roles[0]].parallel_ranks)
         server = ["iperf3", "--server", "--one-off", "--bind", destination.address, "--port", port]
         client = [
             *("iperf3", "--client", destination.address, "--bind", source.address),
@@ -1004,7 +1056,7 @@ def _check_sample(fabric: Fabric, where: str, sample: Sample, data: bytes) -> No
             sample_gbps("ucx_tcp", data)
         except (json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
             raise FabricFailure(FABRIC_EDGE, where, f"unusable iperf3 sample: {error}") from None
-        if test.get("num_streams") != fabric.engines[sample.source_roles[0]].tensor_parallel:
+        if test.get("num_streams") != fabric.engines[sample.source_roles[0]].parallel_ranks:
             raise FabricFailure(FABRIC_EDGE, where, "the iperf3 sample ran another stream count")
         if not connected or any(
             not _same(str(stream.get("local_host")), source.address)

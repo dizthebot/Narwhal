@@ -11,8 +11,15 @@ from narwhal.config.loading import load
 from narwhal.config.serialization import document
 
 OMITTED_AT_DEFAULT = (
-    *("hardware", "engine_contract", "slo.router_overhead_s", "slo.origin"),
-    *("engines.*.pin", "engines.*.attestation_url", "engines.*.shared_device"),
+    *("hardware", "engine_contract", "autoscaling", "slo.router_overhead_s", "slo.origin"),
+    *(
+        "engines.*.pin",
+        "engines.*.attestation_url",
+        "engines.*.shared_device",
+        "engines.*.node",
+        "engines.*.hardware",
+        "engines.*.backfill",
+    ),
 )
 DERIVED_LIMITS = (
     *("engine_count", "control_connections", "data_keepalive_connections"),
@@ -60,6 +67,17 @@ def test_a_saved_config_loads_back_equal(request, fleet_with, tmp_path, base, se
     assert load(saved) == config
 
 
+def test_engine_row_omits_empty_node_and_preserves_set_node(fleet, write_fleet):
+    bare = load(write_fleet(fleet))
+    assert "node" not in document(bare)["engines"][0]
+
+    fleet["engines"][0]["node"] = "worker-a"
+    loaded = load(write_fleet(fleet))
+    assert loaded.engines[0].node == "worker-a"
+    assert document(loaded)["engines"][0]["node"] == "worker-a"
+    assert "node" not in document(loaded)["engines"][1]
+
+
 def test_inspect_config_resolves_the_source_working_directory_and_artifact_paths(
     fleet_with, tmp_path, monkeypatch
 ):
@@ -82,9 +100,16 @@ def test_inspect_config_resolves_the_source_working_directory_and_artifact_paths
 
 def test_inspect_config_settings_spell_out_omitted_optional_values(fleet, write_fleet):
     config = load(write_fleet(fleet))
-    expected = document(config) | {"engine_contract": None, "hardware": None}
+    expected = document(config) | {"engine_contract": None, "hardware": None, "autoscaling": None}
     for row in expected["engines"]:
-        row.update(pin=False, attestation_url="", shared_device=None)
+        row.update(
+            pin=False,
+            attestation_url="",
+            shared_device=None,
+            node="",
+            hardware=None,
+            backfill=False,
+        )
 
     assert inspect_config(config, "fleet.json")["settings"] == expected
 
@@ -108,4 +133,4 @@ def test_inspect_config_derives_the_serving_limits(complete_fleet, write_fleet):
 
     result = inspect_config(load(path), path)
 
-    assert result["derived"] == dict(zip(DERIVED_LIMITS, (3, 9, 32, 4, 64, 72, 10), strict=True))
+    assert result["derived"] == dict(zip(DERIVED_LIMITS, (3, 9, 32, 4, 64, 82, 10), strict=True))

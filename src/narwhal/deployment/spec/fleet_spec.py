@@ -36,7 +36,7 @@ SECRET_KEYS = {
     "engineKey": API_KEY_ENV,
     "attestationKey": ATTESTATION_KEY_ENV,
 }
-PASSWORDS = "sshPasswords"
+SSH_LOGIN_MAP = "sshPasswords"
 MODEL_TOKEN = "modelToken"
 MODEL_TOKEN_VARIABLE = "FLEET_MODEL_TOKEN"
 LAUNCH_INPUTS = (
@@ -45,6 +45,10 @@ LAUNCH_INPUTS = (
     "DECODE_CUDA_GRAPH_MEMORY_GB",
     "GPU_IDS",
     "TENSOR_PARALLEL_SIZE",
+    "DATA_PARALLEL_SIZE",
+    "EXPERT_PARALLEL",
+    "DWDP",
+    "DCP_SIZE",
     "MODEL_DTYPE",
     "KV_CACHE_DTYPE",
     "BLOCK_SIZE",
@@ -82,10 +86,10 @@ def _node(name: str) -> str:
 FIELDS: tuple[tuple[str, str], ...] = (
     ("NARWHAL_SSH_KNOWN_HOSTS", "spec.ssh.knownHosts"),
     ("NARWHAL_SSH_JUMP", "spec.ssh.jump"),
-    (_node("SSH_PASSWORD"), f"{PASSWORDS}.<host> in the secrets file"),
+    (_node("SSH_PASSWORD"), f"{SSH_LOGIN_MAP}.<host> in the secrets file"),
     (
         r"NARWHAL_(STANDBY_ROUTER|ROUTER|LOAD_BALANCER)_SSH_PASSWORD",
-        f"{PASSWORDS}.<host> in the secrets file",
+        f"{SSH_LOGIN_MAP}.<host> in the secrets file",
     ),
     (
         _node("SSH"),
@@ -143,6 +147,8 @@ FIELDS: tuple[tuple[str, str], ...] = (
     ("NARWHAL_RDMA_ROCE_MODE", "spec.engines.rdma.roceMode"),
     (_node("RDMA_GID_INDEX"), "spec.engines.nodes[<n-1>].rdma.gidIndex"),
     (_node("RDMA_ROCE_MODE"), "spec.engines.nodes[<n-1>].rdma.roceMode"),
+    ("NARWHAL_GPUS_PER_ENGINE", "spec.engines.gpusPerEngine"),
+    (_node("GPUS_PER_ENGINE"), "spec.engines.nodes[<n-1>].gpus"),
     (_node("KUBERNETES_NODE"), "spec.engines.nodes[<n-1>].node"),
     ("NARWHAL_KUBERNETES_NAMESPACE", "metadata.namespace"),
     (fleet_resource.HAPROXY_IMAGE_ENV, "spec.images.haproxy"),
@@ -277,6 +283,18 @@ def check_document(document: Mapping[str, Any], *, target: str) -> list[str]:
             "every step from its narwhal-host image"
         )
     engines = spec.get("engines") if isinstance(spec, dict) else None
+    if isinstance(engines, dict):
+        nodes_list = engines.get("nodes")
+        if (
+            isinstance(nodes_list, list)
+            and any(isinstance(entry, dict) and "gpus" in entry for entry in nodes_list)
+            and "gpusPerEngine" not in engines
+            and not all(isinstance(entry, dict) and "gpus" in entry for entry in nodes_list)
+        ):
+            problems.append(
+                "set spec.engines.nodes[].gpus on every entry, or set spec.engines.gpusPerEngine "
+                "as the default"
+            )
     if target == "ssh" and isinstance(engines, dict):
         model = engines.get("model")
         if "image" not in engines:
@@ -355,17 +373,17 @@ def read_secrets(path: Path) -> dict[str, Any]:
         raise InputError([f"spec.ssh.secretsFile: {path} is not a text file"]) from None
     if not isinstance(document, dict):
         raise InputError([f"spec.ssh.secretsFile: {path} holds no mapping of secrets"])
-    known = ", ".join([*SECRET_KEYS, MODEL_TOKEN, PASSWORDS])
+    known = ", ".join([*SECRET_KEYS, MODEL_TOKEN, SSH_LOGIN_MAP])
     for number, (key, value) in enumerate(document.items(), start=1):
         if key in SECRET_KEYS or key == MODEL_TOKEN:
             if not isinstance(value, str):
                 problems.append(f"{path}: {key} must be a string")
-        elif key == PASSWORDS:
+        elif key == SSH_LOGIN_MAP:
             if not isinstance(value, dict) or not all(
                 isinstance(host, str) and isinstance(password, str)
                 for host, password in value.items()
             ):
-                problems.append(f"{path}: {PASSWORDS} maps host names to passwords")
+                problems.append(f"{path}: {SSH_LOGIN_MAP} maps host names to passwords")
         else:
             problems.append(
                 f"{path}: entry {number} is no secret a fleet reads; its keys are {known}"
@@ -647,6 +665,7 @@ def ssh_env(
     problems.extend(fleet_env.gpu_ids_problems(engines))
     for n, node in enumerate(nodes, start=1):
         prefix = f"NARWHAL_NODE_{n}_"
+        _put(env, prefix + "GPUS_PER_ENGINE", node, "gpus")
         _put(env, prefix + "FABRIC_INTERFACE", node, "fabricInterface")
         node_rdma = _block(node, "rdma")
         _put(env, prefix + "RDMA_GID_INDEX", node_rdma, "gidIndex")
@@ -701,9 +720,11 @@ def ssh_env(
     for key, name in SECRET_KEYS.items():
         if secrets.get(key):
             env[name] = str(secrets[key])
-    for host, password in (secrets.get(PASSWORDS) or {}).items():
+    for host, password in (secrets.get(SSH_LOGIN_MAP) or {}).items():
         if host not in hosts.destinations:
-            problems.append(f"secrets file: {PASSWORDS}.{host} names no host of spec.ssh.hosts")
+            problems.append(
+                f"secrets file: {SSH_LOGIN_MAP}.{host} does not match any host in spec.ssh.hosts"
+            )
         elif password:
             env[hosts.variables.get(host, f"NARWHAL_{host}") + "_PASSWORD"] = str(password)
 

@@ -14,6 +14,28 @@ class SglangKvEvents(MsgpackKvEvents):
     min_block_tokens = 64
     batch_shape = "[timestamp, events, dp_rank]"
 
+    def stored_tokens(self, tokens: Any) -> list[int]:
+        """Extract integer token IDs from flat lists or EAGLE bigram token pairs."""
+        if not isinstance(tokens, list):
+            raise ValueError("stored-block token IDs must be integers")
+        if all(type(t) is int for t in tokens):
+            return tokens
+        out: list[int] = []
+        previous_next: int | None = None
+        for pair in tokens:
+            if (
+                not isinstance(pair, list | tuple)
+                or len(pair) != 2
+                or type(pair[0]) is not int
+                or type(pair[1]) is not int
+            ):
+                raise ValueError("stored-block token IDs must be integers or integer bigrams")
+            if previous_next is not None and pair[0] != previous_next:
+                raise ValueError("stored-block token IDs bigrams must be contiguous")
+            out.append(pair[0])
+            previous_next = pair[1]
+        return out
+
     def stored(
         self, item: dict[str, Any], parent: Hashable | None, tokens: list[int]
     ) -> StoredBlocks:
@@ -30,6 +52,7 @@ class SglangKvEvents(MsgpackKvEvents):
             named + ((salt,) if salt is not None and index == 0 and parent is None else ())
             for index in range(len(hashes))
         )
+        pool = item.get("pool")
         return StoredBlocks(
             hashes,
             parent,
@@ -38,4 +61,5 @@ class SglangKvEvents(MsgpackKvEvents):
             None if adapter is None else str(adapter),
             extras if any(extras) else None,
             medium=item.get("medium"),
+            pool=pool if isinstance(pool, str) and pool else None,
         )

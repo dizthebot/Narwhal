@@ -30,36 +30,18 @@ spec:
 
 `NARWHAL_<input>` applies to every engine. `NARWHAL_NODE_<n>_<input>` applies to engine `<n>` (counted from 1) and overrides the fleet-wide value.
 
-Discovery parses each string value into typed fields in the launch document. For example, discovery converts this input:
-
-```yaml
-spec:
-  engines:
-    launch:
-      - name: NARWHAL_CONTEXT_LENGTH
-        value: "8192"
-```
-
-into a numeric `runtime.context_length` on every engine:
-
-```json
-{
-  "engines": {
-    "engine-1": {
-      "runtime": {
-        "context_length": 8192
-      }
-    }
-  }
-}
-```
+Discovery parses each string value into typed fields in the launch document. For example, `NARWHAL_CONTEXT_LENGTH: "8192"` becomes `runtime.context_length: 8192` on every engine.
 
 | Input | Default | Backends | Meaning |
 | --- | --- | --- | --- |
 | `ENGINE_BACKEND` | `vllm` | All | Engine backend (`vllm`, `sglang`, or `trtllm`). Fleet-wide only. |
 | `ENGINE_CONNECTOR` | `nixl` for vLLM, `mooncake` for SGLang, `ucx` for TensorRT-LLM | All | Backend KV connector. Fleet-wide only. |
 | `GPU_IDS` | Host GPUs assigned by discovery | All | Comma-separated GPU indices or UUIDs for the engine. |
-| `TENSOR_PARALLEL_SIZE` | Engine GPU count | All | Tensor-parallel size. |
+| `TENSOR_PARALLEL_SIZE` | Engine GPUs / `DATA_PARALLEL_SIZE` | All | Tensor-parallel size. |
+| `DATA_PARALLEL_SIZE` | `1` | All | Data-parallel attention replicas. `DATA_PARALLEL_SIZE * TENSOR_PARALLEL_SIZE` must equal engine GPUs. |
+| `EXPERT_PARALLEL` | `false` | All | `true` or `false`. Shards experts across `DATA_PARALLEL_SIZE * TENSOR_PARALLEL_SIZE` ranks. |
+| `DWDP` | `false` | All | `true` or `false`. Enables distributed weight data parallelism. Requires `EXPERT_PARALLEL=true`. |
+| `DCP_SIZE` | `1` | All | Decode context-parallel degree inside tensor-parallel ranks. Must divide `TENSOR_PARALLEL_SIZE`. |
 | `MODEL_DTYPE` | Checkpoint dtype, or `bfloat16` when unset | All | Model weight dtype (`bfloat16` or `float16`). |
 | `KV_CACHE_DTYPE` | `auto` | All | KV cache dtype: `auto`, `fp8`, or `fp8_e4m3` on vLLM, `auto` or `fp8_e4m3` on SGLang, and `auto` or `fp8` on TensorRT-LLM. Fleet-wide only. |
 | `CONTEXT_LENGTH` | Checkpoint `max_position_embeddings`, capped at 16384 | All | Context length in tokens (`runtime.context_length`). |
@@ -79,19 +61,25 @@ into a numeric `runtime.context_length` on every engine:
 | `TRANSFER_DEVICES` | `[]`, or discovered HCA verbs device for `ucx_rdma` | All | JSON array written to `transfer.devices`. |
 | `MODEL_CONFIG_SHA256` | Unset | All | Expected SHA-256 digest of the checkpoint's `config.json`. Discovery fails on mismatch. |
 
-When `spec.engines.gpusPerEngine` is set, each `GPU_IDS` entry must list that exact number of IDs. All GPUs assigned to one engine must be the same GPU product, and engines on the same host cannot share a GPU. `narwhal deploy plan` rejects fleets whose engines differ in GPU count or tensor-parallel size.
+When `spec.engines.gpusPerEngine` is set, each `GPU_IDS` entry must list that exact number of IDs. All GPUs assigned to one engine must be the same GPU product, and engines on the same host cannot share a GPU. `narwhal deploy plan` validates mixed tensor-parallel sizes against the backend connector's rules before starting engines:
 
-Discovery also adds model- and version-specific flags automatically:
+- vLLM NIXL requires one size to divide the other and the larger size to stay within the model's KV heads. When the prefill engine is larger, block sizes must match. Role switching applies both directions.
+- SGLang Mooncake requires one size to divide the other.
+- TensorRT-LLM requires each size in a mixed pair to be a power of two.
 
-- When the model or tokenizer configuration uses custom code, discovery adds the backend's trust-remote-code flag.
-- For GGUF models on vLLM, discovery adds `--load-format gguf` and `--hf-config-path /model`.
-- On SGLang 0.5.23 and later, discovery adds `--decode-attention-backend flashinfer`. On SGLang 1.0.0 and later, discovery sets `--prefill-attention-backend` to `trtllm_mha` on [Blackwell GPUs](../../integrations/sglang.md#attention-backends-and-page-size) and to `flashinfer` on other GPUs or when `BLOCK_SIZE` is `1`.
-- For models with convolution or state-space layers, discovery sets `VLLM_SSM_CONV_STATE_LAYOUT=DS` in `runtime.environment` on vLLM. On SGLang versions before 0.5.23, discovery adds `--mamba-radix-cache-strategy no_buffer`, plus `--disable-overlap-schedule` unless prefix caching is disabled.
+On Kubernetes, `spec.engines.nodes[].gpus` selects per-engine GPU counts and tensor-parallel sizes, and the controller groups matching sizes into per-shape StatefulSets.
+
+Discovery also adds backend flags automatically:
+
+- For custom model or tokenizer code, discovery adds the backend's trust-remote-code flag.
+- For GGUF checkpoints on vLLM, discovery adds `--load-format gguf` and `--hf-config-path /model`.
+- On SGLang 0.5.23+, discovery adds `--decode-attention-backend flashinfer`. On 1.0.0+, discovery sets `--prefill-attention-backend` to `trtllm_mha` on [Blackwell GPUs](../../integrations/sglang.md#attention-backends-and-page-size) and `flashinfer` elsewhere or at `BLOCK_SIZE` `1`.
+- For convolution or state-space models, discovery sets `VLLM_SSM_CONV_STATE_LAYOUT=DS` on vLLM. On SGLang before 0.5.23, discovery adds `--mamba-radix-cache-strategy no_buffer`, plus `--disable-overlap-schedule` when prefix caching is on.
 
 Narwhal rejects a `spec.engines.launch` entry when:
 
-- Another fleet field already sets the variable (such as `NARWHAL_ENGINE_IMAGE`, `NARWHAL_MODEL_DIR`, or `NARWHAL_FABRIC_INTERFACE`). Narwhal names the conflicting field in the validation error. See [Environment variables](environment.md) for the full mapping.
-- The variable name contains a credential word such as `SECRET`, `PASSWORD`, `TOKEN`, or `KEY`. Set the engine API key in `spec.engines.apiKeySecret` or the secrets file, and set the control token in `spec.controlTokenSecret` or the secrets file.
+- Another fleet field sets the variable (for example `NARWHAL_ENGINE_IMAGE` or `NARWHAL_MODEL_DIR`). See [Environment variables](environment.md).
+- The variable name contains `SECRET`, `PASSWORD`, `TOKEN`, or `KEY`. Use `spec.engines.apiKeySecret`, `spec.controlTokenSecret`, or the secrets file instead.
 
 ## The `narwhal.engine-launch` document
 
@@ -107,9 +95,13 @@ On SSH hosts, the `discover` stage writes the launch document to `engine-launch.
 
 | Field | Required | Values | Meaning |
 | --- | --- | --- | --- |
-| `accelerator` | Yes | Nonempty string | GPU product name. Must equal `hardware.accelerator` in the router fleet file. |
+| `accelerator` | Yes | Nonempty string | GPU product name. Must equal `hardware.accelerator` or the engine's `engines[].hardware.accelerator` in the router fleet file. |
 | `gpu_ids` | Yes | One or more distinct GPU indices or UUIDs | GPUs assigned to the engine. |
 | `tensor_parallel_size` | Yes | Integer from 1 to the length of `gpu_ids` | Tensor-parallel size. |
+| `data_parallel_size` | No | Integer, at least 1 | Data-parallel replicas (omitted when `1`). |
+| `expert_parallel` | No | `true` or `false` | Expert-parallel sharding across all ranks (omitted when `false`). |
+| `dwdp` | No | `true` or `false` | Distributed weight data parallelism. Requires `expert_parallel: true` (omitted when `false`). |
+| `dcp_size` | No | Divisor of `tensor_parallel_size` | Decode context-parallel degree inside tensor-parallel ranks (omitted when `1`). |
 | `gpu_visibility_env` | Yes | `CUDA_VISIBLE_DEVICES` or `ROCR_VISIBLE_DEVICES` | Environment variable that selects the GPUs and determines CUDA vs. ROCm rules in [Transfer](#transfer). |
 | `accelerator_devices` | Yes | Paths under `/dev` | Device nodes mounted into the engine container. ROCm engines require `/dev/kfd` and at least one `/dev/dri` path. |
 | `network_mode` | Yes | `host` | Container network mode. |
@@ -119,7 +111,7 @@ On SSH hosts, the `discover` stage writes the launch document to `engine-launch.
 | `nvlink_peers` | No | GPU indices and UUIDs | GPUs reachable over NVLink from every GPU of this engine. Populated by discovery. |
 | `shared_device` | No | Object | Memory budget when multiple engines share one GPU. See [Shared device](#shared-device). |
 
-In the router fleet file, `hardware.accelerators_per_engine` must equal the length of `gpu_ids`, and `hardware.tensor_parallel` must equal `tensor_parallel_size`.
+In the router fleet file, each engine's `engines[].hardware` (or top-level `hardware`) must match its `gpu_ids` count and `tensor_parallel_size`. Any `data_parallel`, `expert_parallel`, `dwdp`, or `dcp_size` settings must also match.
 
 ### Transfer
 
@@ -139,7 +131,7 @@ The launcher sets `UCX_TLS` to `tcp,sm,self,<gpu_tls>` for `ucx_tcp` and `rc,sm,
 
 ### Shared device
 
-`shared_device` requires all four fields below, `CUDA_VISIBLE_DEVICES`, a single GPU, and `tensor_parallel_size` set to `1`. Kubernetes engines cannot use `shared_device`.
+`shared_device` requires all four fields below, `CUDA_VISIBLE_DEVICES`, one GPU, `tensor_parallel_size` `1`, and default parallel settings. Kubernetes engines cannot use `shared_device`.
 
 | Field | Values | Meaning |
 | --- | --- | --- |
@@ -158,7 +150,7 @@ All three backends share these `runtime` fields:
 | --- | --- | --- |
 | `backend` | `vllm`, `sglang`, or `trtllm` | Engine backend. Defaults to `vllm`. |
 | `connector` | Backend-specific | KV connector name. |
-| `expected_packages` | Object mapping package names to version strings | Package versions required inside the engine image. A version without a local label (such as `2.13.0`) matches builds with or without a local label (such as `2.13.0+cu130`). A version with a local label must match exactly. |
+| `expected_packages` | Object mapping package names to version strings | Required package versions in the image. A pin without a local label (`2.13.0`) matches builds with or without one (`2.13.0+cu130`). Labeled pins must match verbatim. |
 | `model_dtype` | `bfloat16` or `float16` | Model weight dtype. |
 | `kv_cache_dtype` | See [`KV_CACHE_DTYPE`](#launch-inputs) | KV cache dtype. |
 | `context_length` | Integer, at least 1 | Context length in tokens. |
@@ -172,7 +164,7 @@ All three backends share these `runtime` fields:
 
 `narwhal deploy` rejects a launch document whose engines differ in `backend`, `model_dtype`, or `kv_cache_dtype`.
 
-`extra_args` cannot repeat a flag managed by another launch document field. Each `environment` key must use uppercase letters, digits, and underscores, and its value must be a single-line string. Keys must equal `LD_LIBRARY_PATH` or `PYTHONPATH`, or start with `UCX_`, `NIXL_`, `NCCL_`, `PYTORCH_`, `TORCH_SYMM_MEM_`, `SAFETENSORS_`, or a backend prefix. Keys cannot contain `PASSWORD`, `TOKEN`, `SECRET`, `API_KEY`, or `SSH`. The launcher also rejects variables it sets directly: `CUDA_VISIBLE_DEVICES`, `UCX_NET_DEVICES`, `UCX_TLS`, `UCX_SHM_DEVICES`, `UCX_TCP_PORT_RANGE`, and `ROCR_VISIBLE_DEVICES` (on vLLM).
+`extra_args` cannot repeat a flag managed by another launch field. Each `environment` entry maps an uppercase `[A-Z][A-Z0-9_]*` key to a single-line string. Keys must be `LD_LIBRARY_PATH` or `PYTHONPATH`, or start with `UCX_`, `NIXL_`, `NCCL_`, `PYTORCH_`, `TORCH_SYMM_MEM_`, `SAFETENSORS_`, or a backend prefix. Keys cannot contain `PASSWORD`, `TOKEN`, `SECRET`, `API_KEY`, or `SSH`. The launcher reserves `CUDA_VISIBLE_DEVICES`, `UCX_NET_DEVICES`, `UCX_TLS`, `UCX_SHM_DEVICES`, `UCX_TCP_PORT_RANGE`, and `ROCR_VISIBLE_DEVICES` (on vLLM).
 
 #### vLLM
 
@@ -192,14 +184,16 @@ All three backends share these `runtime` fields:
 
 | `extra_args` | Options |
 | --- | --- |
-| With a value | `--gpu-memory-utilization`, `--max-num-batched-tokens`, `--reasoning-parser`, `--tool-call-parser`, `--attention-backend`, `--hf-config-path`, `--load-format` |
+| With a value | `--gpu-memory-utilization`, `--max-num-batched-tokens`, `--reasoning-parser`, `--tool-call-parser`, `--attention-backend`, `--hf-config-path`, `--load-format`, `--speculative-config`, `--kv-offloading-size`, `--kv-offloading-backend` |
 | Flags | `--trust-remote-code`, `--enable-auto-tool-choice`, `--language-model-only`, `--enforce-eager`, `--async-scheduling`, `--no-disable-hybrid-kv-cache-manager`, `--disable-hybrid-kv-cache-manager`, `--no-enable-extensible-kv-cache` |
 
-Starting in vLLM 0.34.0, vLLM expands its KV cache after warm-up when the engine process can open an NVIDIA IMEX channel, and keeps a fixed cache size under NIXL otherwise. Pass `--no-enable-extensible-kv-cache` to keep the cache fixed on every host.
+With `--kv-offloading-size` (positive GiB, requires prefix caching), the launcher wraps `NixlConnector` and `OffloadingConnector` in `MultiConnector`. Pass `--kv-offloading-backend native` only with `--kv-offloading-size`.
+
+On vLLM 0.34.0+, the engine expands KV cache capacity after warm-up when an NVIDIA IMEX channel is available. Without IMEX, NIXL keeps capacity fixed. Pass `--no-enable-extensible-kv-cache` to keep capacity fixed on every host.
 
 Allowed `environment` prefixes are `VLLM_`, `ROCM_`, `HIP_`, `HSA_`, and `AITER_` (any variable containing `SKIP_COMPAT` is rejected). The vLLM launcher also reserves `NIXL_HOST_IP`, `VLLM_NIXL_SIDE_CHANNEL_HOST`, `VLLM_NIXL_SIDE_CHANNEL_PORT`, `VLLM_API_KEY`, `VLLM_MEDIA_CONNECTOR`, and `VLLM_MEDIA_URL_ALLOW_REDIRECTS`.
 
-Discovery populates `media_domains` from `spec.serving.mediaDomains`. In a hand-written launch document, copy `serving.media_domains` from the router fleet file. The launcher sets `VLLM_MEDIA_CONNECTOR=http` to check the domain allowlist and `VLLM_MEDIA_URL_ALLOW_REDIRECTS=0` so an allowed host cannot redirect the engine elsewhere. See [Media URLs](../../concepts/security.md#media-urls).
+Discovery populates `media_domains` from `spec.serving.mediaDomains`. In hand-written launch files, copy `serving.media_domains` from the fleet file. The launcher sets `VLLM_MEDIA_CONNECTOR=http` for domain checks and `VLLM_MEDIA_URL_ALLOW_REDIRECTS=0` to block redirects. See [Media URLs](../../concepts/security.md#media-urls).
 
 Single-file checkpoints must end in `.gguf` and include `vllm-gguf-plugin` in `expected_packages`.
 
@@ -221,8 +215,8 @@ SGLang may cap running requests below `max_sequences`. See [Sequence limit](../.
 
 | `extra_args` | Options |
 | --- | --- |
-| With a value | `--mem-fraction-static`, `--chunked-prefill-size`, `--max-total-tokens`, `--max-prefill-tokens`, `--reasoning-parser`, `--tool-call-parser`, `--load-format`, `--disaggregation-ib-device`, `--mamba-ssm-dtype`, `--max-mamba-cache-size`, `--mamba-radix-cache-strategy`, `--decode-attention-backend`, `--prefill-attention-backend`, `--flashinfer-allreduce-fusion-backend`, `--nccl-port` |
-| Flags | `--trust-remote-code`, `--disable-decode-cuda-graph`, `--disable-prefill-cuda-graph`, `--enable-mixed-chunk`, `--disable-overlap-schedule`, `--enforce-disable-flashinfer-allreduce-fusion` |
+| With a value | `--mem-fraction-static`, `--chunked-prefill-size`, `--max-total-tokens`, `--max-prefill-tokens`, `--reasoning-parser`, `--tool-call-parser`, `--load-format`, `--disaggregation-ib-device`, `--mamba-ssm-dtype`, `--max-mamba-cache-size`, `--mamba-radix-cache-strategy`, `--decode-attention-backend`, `--prefill-attention-backend`, `--speculative-algorithm`, `--speculative-num-steps`, `--speculative-eagle-topk`, `--speculative-num-draft-tokens`, `--hicache-ratio`, `--hicache-size`, `--hicache-io-backend`, `--hicache-mem-layout`, `--hicache-write-policy`, `--flashinfer-allreduce-fusion-backend`, `--nccl-port` |
+| Flags | `--trust-remote-code`, `--disable-decode-cuda-graph`, `--disable-prefill-cuda-graph`, `--enable-mixed-chunk`, `--disable-overlap-schedule`, `--enable-hierarchical-cache`, `--enforce-disable-flashinfer-allreduce-fusion` |
 
 Each `extra_args` option may appear at most once. Allowed `environment` prefixes are `SGLANG_`, `MOONCAKE_`, and `MC_`. The SGLang launcher also reserves `SGLANG_HOST_IP`, `SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT`, `NARWHAL_SGLANG_BOOTSTRAP_HOST`, `NARWHAL_SGLANG_BOOTSTRAP_PORT`, and `NARWHAL_SGLANG_API_KEY`.
 
@@ -230,10 +224,12 @@ Narwhal rejects these SGLang flag combinations before launch:
 
 - `--chunked-prefill-size` not divisible by `block_size`.
 - `--mamba-radix-cache-strategy no_buffer` with `block_size` above `1`.
-- An attention backend incompatible with the configured `block_size`, such as `trtllm_mha` at `block_size` `1`.
-- `--flashinfer-allreduce-fusion-backend` combined with `--enforce-disable-flashinfer-allreduce-fusion`.
+- Attention backends incompatible with `block_size`, such as `trtllm_mha` at `block_size` `1`.
+- `--flashinfer-allreduce-fusion-backend` with `--enforce-disable-flashinfer-allreduce-fusion`.
+- `--enable-hierarchical-cache` without prefix caching, or `--hicache-*` without `--enable-hierarchical-cache`.
+- `--hicache-ratio` at or below `0`, or non-integer or negative `--hicache-size`.
 
-SGLang requires a model directory and rejects single-file checkpoints.
+SGLang requires a model directory.
 
 SGLang requires an admin key to switch roles, so Narwhal passes the engine API key to both `--api-key` and `--admin-api-key`. Set `engineKey` in the secrets file on SSH hosts. On Kubernetes, the controller generates a key when `spec.engines.apiKeySecret` is unset.
 
@@ -263,7 +259,7 @@ The launcher passes `--max_num_tokens 8192` unless `extra_args` sets `--max_num_
 
 Structured output requires `guided_decoding: true`. If `xgrammar` does not support the model's tokenizer, or the model directory is missing a tokenizer, the engine fails to start. Set `guided_decoding` to `false` for those models. The engine then ignores `response_format`.
 
-TensorRT-LLM requires a model directory and rejects single-file checkpoints.
+TensorRT-LLM requires a model directory.
 
 <a id="launch-record-of-one-engine"></a>
 

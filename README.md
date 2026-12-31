@@ -78,7 +78,7 @@ Using NVIDIA DGX B200, the [benchmark suite](https://github.com/narwhal-inferenc
     </tr>
     <tr>
       <td>Qwen3-235B real coding traces (TTFT &lt;= 2.5 s, TPOT &lt;= 35 ms)</td>
-      <td><b>89.1%</b></td>
+      <td><b>90.1%</b></td>
       <td>74.3%</td>
       <td>73.5%</td>
       <td>75.2%</td>
@@ -105,33 +105,33 @@ See the [interactive SLA cliff and TCO explorer](https://narwhal-inference.com/e
   </thead>
   <tbody>
     <tr>
-      <td>Role hot-swap</td>
-      <td>Reassigns prefill and decode roles across a GPU fleet, with NIXL key-value (KV) transfer between them</td>
+      <td>Role hot-swap &amp; elasticity</td>
+      <td>Reassigns prefill and decode roles across uniform or mixed-size GPU groups with NIXL or Mooncake KV transfer, and scales active engines elastically</td>
       <td><a href="https://docs.narwhal-inference.com/concepts/"><img src="https://img.shields.io/badge/docs-Core%20concepts-0f766e" alt="Core concepts documentation"></a></td>
     </tr>
     <tr>
-      <td>Serving</td>
-      <td>Serves completion and chat requests, streamed or buffered, with latency-aware admission</td>
+      <td>Serving &amp; priority</td>
+      <td>Routes across GPU and host-RAM prefix tiers with latency-aware admission, <code>P0</code> to <code>P2</code> priority queues, and low-priority decode preemption</td>
       <td><a href="https://docs.narwhal-inference.com/reference/#http-api"><img src="https://img.shields.io/badge/docs-HTTP%20API%20reference-0f766e" alt="HTTP API reference documentation"></a></td>
     </tr>
     <tr>
-      <td>Fault tolerance</td>
-      <td>Fails over to a warm-standby router, readmits engines using their live process generation, and adds or removes engines without a restart</td>
+      <td>Fault tolerance &amp; rollouts</td>
+      <td>Fails over to a standby router, rolls engine images and releases live with <code>narwhal deploy roll</code>, and adds or drains engines without a restart</td>
       <td><a href="https://docs.narwhal-inference.com/operate/"><img src="https://img.shields.io/badge/docs-Operating%20Narwhal-0f766e" alt="Operating Narwhal documentation"></a></td>
     </tr>
     <tr>
       <td>Measurement</td>
-      <td>Profiles engines, runs ordered benchmark points, and saves evidence from each point</td>
+      <td>Profiles prefill, decode, and host-RAM KV curves, simulates elastic sizing with <code>narwhal what-if</code>, and records benchmark evidence</td>
       <td><a href="https://docs.narwhal-inference.com/measure/"><img src="https://img.shields.io/badge/docs-Measuring%20a%20fleet-0f766e" alt="Measuring a fleet documentation"></a></td>
     </tr>
     <tr>
       <td>Observability</td>
-      <td>Exports router and engine metrics to Prometheus and a provisioned Grafana dashboard</td>
+      <td>Streams live SLO views in <code>narwhal fleet watch</code> and <code>narwhal fleet console</code>, and exports metrics to Prometheus and Grafana</td>
       <td><a href="https://docs.narwhal-inference.com/observe/monitoring/"><img src="https://img.shields.io/badge/docs-Setting%20up%20monitoring-0f766e" alt="Setting up monitoring documentation"></a></td>
     </tr>
     <tr>
       <td>Operator tooling</td>
-      <td>Checks fleet files offline and collects private diagnostic bundles</td>
+      <td>Guides setup with <code>narwhal deploy init</code>, validates manifests with source-caret diagnostics, repairs workspaces via <code>narwhal doctor --fix</code>, and installs shell completions</td>
       <td><a href="https://docs.narwhal-inference.com/reference/#cli"><img src="https://img.shields.io/badge/docs-CLI%20reference-0f766e" alt="CLI reference documentation"></a></td>
     </tr>
     <tr>
@@ -144,7 +144,7 @@ See the [interactive SLA cliff and TCO explorer](https://narwhal-inference.com/e
 
 ## How engines change roles
 
-The role controller scores the current role split alongside each neighboring split that differs by one engine, using measured engine profiles, offered demand, and resident work. It switches an engine only when the worst projected SLO ratio improves and every role, lifecycle, and resident-work guard passes. New requests use the updated split. Resident requests finish on their assigned engines.
+The role controller scores the current split and each one-engine neighbor using measured profiles, offered demand, and resident work. It switches an engine only when the worst projected SLO ratio improves and every role, lifecycle, and resident-work guard passes. New requests use the updated split. Resident requests finish on their assigned engines.
 
 <p align="center">
   <a href="https://docs.narwhal-inference.com/concepts/role-control/"><img src="https://img.shields.io/badge/docs-Role%20control%20and%20capacity%20floors-0f766e" alt="Role control and capacity floors documentation"></a>

@@ -7,8 +7,9 @@ import re
 from typing import TYPE_CHECKING
 
 from ..backends import load as load_backend
-from ..types import RoleModel
-from .model import CONTRACT_INT_FIELDS, checks_handshake
+from ..engines.connector import EngineShape, transfer_pair_problems
+from ..types import Role, RoleModel
+from .model import CONTRACT_INT_FIELDS, HardwareSpec, checks_handshake
 
 if TYPE_CHECKING:
     from .model import EngineContract, FleetConfig, SharedDeviceAllocation
@@ -22,6 +23,7 @@ def validate(config: FleetConfig, source: str = "config") -> None:
     _check_health(config, problems)
     _check_backend(config, problems)
     _check_pool_minimums(config, problems)
+    _check_autoscaling(config, problems)
     _check_contract(config, problems)
     _check_hardware(config, problems)
     _check_shared_devices(config, problems)
@@ -323,6 +325,80 @@ def _check_pool_minimums(config: FleetConfig, problems: list[str]) -> None:
             )
 
 
+def _check_autoscaling(config: FleetConfig, problems: list[str]) -> None:
+    """Validate optional `autoscaling` bounds, utilization targets, and cooldowns."""
+    policy = config.autoscaling
+    if policy is None:
+        return
+    if not isinstance(policy.advisory, bool):
+        problems.append("autoscaling.advisory must be a boolean")
+    for name, minimum in (
+        ("min_engines", 0),
+        ("max_engines", 0),
+        ("refusal_count_trigger", 1),
+        ("scale_up_confirmations", 1),
+        ("scale_down_confirmations", 1),
+    ):
+        value = getattr(policy, name)
+        if not isinstance(value, int) or isinstance(value, bool):
+            problems.append(f"autoscaling.{name} must be an integer")
+        elif minimum == 0 and value < 0:
+            problems.append(f"autoscaling.{name} must be nonnegative, got {value}")
+        elif minimum == 1 and value < 1:
+            problems.append(f"autoscaling.{name} must be at least 1, got {value}")
+    if not 0 < policy.target_utilization <= 1.0:
+        problems.append(
+            f"autoscaling.target_utilization must be in (0, 1], got {policy.target_utilization}"
+        )
+    if not 0 < policy.kv_headroom_ratio <= 1.0:
+        problems.append(
+            f"autoscaling.kv_headroom_ratio must be in (0, 1], got {policy.kv_headroom_ratio}"
+        )
+    if policy.refusal_window_s <= 0:
+        problems.append(
+            f"autoscaling.refusal_window_s must be positive, got {policy.refusal_window_s}"
+        )
+    for name in ("scale_up_cooldown_s", "scale_down_cooldown_s"):
+        value = getattr(policy, name)
+        if value < 0:
+            problems.append(f"autoscaling.{name} must be nonnegative, got {value}")
+    if not 0 <= policy.hysteresis_margin < 1.0:
+        problems.append(
+            f"autoscaling.hysteresis_margin must be in [0, 1), got {policy.hysteresis_margin}"
+        )
+    valid_bounds = (
+        isinstance(policy.min_engines, int)
+        and not isinstance(policy.min_engines, bool)
+        and isinstance(policy.max_engines, int)
+        and not isinstance(policy.max_engines, bool)
+    )
+    if valid_bounds and policy.max_engines > 0:
+        if policy.min_engines > policy.max_engines:
+            problems.append(
+                f"autoscaling.max_engines {policy.max_engines} must be at least "
+                f"autoscaling.min_engines {policy.min_engines}"
+            )
+        role_floor = config.min_prefill + config.min_decode
+        if (
+            isinstance(config.min_prefill, int)
+            and not isinstance(config.min_prefill, bool)
+            and isinstance(config.min_decode, int)
+            and not isinstance(config.min_decode, bool)
+            and len(config.engines) > 1
+            and policy.max_engines < role_floor
+        ):
+            problems.append(
+                f"autoscaling.max_engines {policy.max_engines} is below "
+                f"controller.min_prefill plus controller.min_decode ({role_floor})"
+            )
+        pinned = sum(1 for spec in config.engines if spec.pin)
+        if pinned > policy.max_engines:
+            problems.append(
+                f"autoscaling.max_engines {policy.max_engines} is below pinned engine count "
+                f"{pinned}"
+            )
+
+
 def _check_contract(config: FleetConfig, problems: list[str]) -> None:
     if config.engine_restart_policy not in ("individual", "whole_wave"):
         problems.append("recovery.engine_restart_policy must be 'individual' or 'whole_wave'")
@@ -372,18 +448,121 @@ def contract_problems(
     return problems
 
 
-def _check_hardware(config: FleetConfig, problems: list[str]) -> None:
-    if config.hardware is not None:
-        if not config.hardware.accelerator:
-            problems.append("hardware.accelerator is required")
-        if config.hardware.accelerators_per_engine < 1:
-            problems.append("hardware.accelerators_per_engine must be at least 1")
-        if config.hardware.tensor_parallel < 1:
-            problems.append("hardware.tensor_parallel must be at least 1")
-        elif config.hardware.tensor_parallel > config.hardware.accelerators_per_engine:
+def _check_hardware_spec(
+    hardware: HardwareSpec, prefix: str, problems: list[str], *, kv_heads: int | None = None
+) -> bool:
+    start = len(problems)
+    if not hardware.accelerator:
+        problems.append(f"{prefix}.accelerator is required")
+    if hardware.accelerators_per_engine < 1:
+        problems.append(f"{prefix}.accelerators_per_engine must be at least 1")
+    if hardware.tensor_parallel < 1:
+        problems.append(f"{prefix}.tensor_parallel must be at least 1")
+    if hardware.data_parallel < 1:
+        problems.append(f"{prefix}.data_parallel must be at least 1")
+    if hardware.dcp_size < 1:
+        problems.append(f"{prefix}.dcp_size must be at least 1")
+    elif hardware.tensor_parallel >= 1 and (
+        hardware.dcp_size > hardware.tensor_parallel
+        or hardware.tensor_parallel % hardware.dcp_size != 0
+    ):
+        problems.append(
+            f"{prefix}.dcp_size ({hardware.dcp_size}) must divide {prefix}.tensor_parallel "
+            f"({hardware.tensor_parallel})"
+        )
+    if hardware.dwdp and not hardware.expert_parallel:
+        problems.append(f"{prefix}.dwdp requires {prefix}.expert_parallel to be true")
+    if (
+        hardware.accelerators_per_engine >= 1
+        and hardware.tensor_parallel >= 1
+        and hardware.data_parallel >= 1
+    ):
+        wide = (
+            hardware.data_parallel > 1
+            or hardware.expert_parallel
+            or hardware.dwdp
+            or hardware.dcp_size > 1
+        )
+        ranks = hardware.parallel_ranks
+        if wide:
+            if ranks != hardware.accelerators_per_engine:
+                problems.append(
+                    f"{prefix}.data_parallel ({hardware.data_parallel}) * "
+                    f"{prefix}.tensor_parallel ({hardware.tensor_parallel}) must equal "
+                    f"{prefix}.accelerators_per_engine ({hardware.accelerators_per_engine})"
+                )
+        elif hardware.tensor_parallel > hardware.accelerators_per_engine:
             problems.append(
-                "hardware.tensor_parallel cannot exceed hardware.accelerators_per_engine"
+                f"{prefix}.tensor_parallel cannot exceed {prefix}.accelerators_per_engine"
             )
+    if (
+        kv_heads is not None
+        and kv_heads > 0
+        and hardware.tensor_parallel >= 1
+        and hardware.dcp_size >= 1
+        and hardware.tensor_parallel % hardware.dcp_size == 0
+    ):
+        kv_shards = hardware.tensor_parallel // hardware.dcp_size
+        if kv_shards > 1 and kv_heads % kv_shards != 0 and kv_shards % kv_heads != 0:
+            if hardware.dcp_size > 1:
+                problems.append(
+                    f"engine_contract.kv_heads ({kv_heads}) is not divisible "
+                    f"by {prefix}.tensor_parallel / {prefix}.dcp_size ({kv_shards})"
+                )
+            else:
+                problems.append(
+                    f"engine_contract.kv_heads ({kv_heads}) is not divisible "
+                    f"by {prefix}.tensor_parallel ({hardware.tensor_parallel})"
+                )
+    return len(problems) == start
+
+
+def _check_hardware(config: FleetConfig, problems: list[str]) -> None:
+    kv_heads = (
+        config.engine_contract.kv_heads
+        if config.engine_contract is not None and config.engine_contract.kv_heads > 0
+        else None
+    )
+    valid = True
+    if config.hardware is not None:
+        valid = (
+            _check_hardware_spec(config.hardware, "hardware", problems, kv_heads=kv_heads) and valid
+        )
+    with_own = [
+        (engine.iid, engine.hardware) for engine in config.engines if engine.hardware is not None
+    ]
+    for iid, hardware in with_own:
+        valid = (
+            _check_hardware_spec(hardware, f"{iid}.hardware", problems, kv_heads=kv_heads) and valid
+        )
+    if config.hardware is None and with_own and len(with_own) != len(config.engines):
+        missing = ", ".join(engine.iid for engine in config.engines if engine.hardware is None)
+        problems.append(
+            f"{missing}: per-engine hardware is required on every engine when fleet hardware is "
+            "omitted"
+        )
+        return
+    if not valid:
+        return
+    resolved = {
+        engine.iid: hw
+        for engine in config.engines
+        if (hw := config.engine_hardware(engine)) is not None
+    }
+    if len(resolved) < 2:
+        return
+    accelerators = {hw.accelerator for hw in resolved.values()}
+    if len(accelerators) > 1:
+        problems.append("engines must share one hardware.accelerator")
+    try:
+        kv = load_backend(config.backend).connector(config.connector)
+    except ValueError:
+        return
+    producers = [e.iid for e in config.engines if not (e.pin and e.role is Role.DECODE)]
+    consumers = [e.iid for e in config.engines if not (e.pin and e.role is Role.PREFILL)]
+    pairs = [(a, b) for a in producers for b in consumers if a != b]
+    shapes = {iid: EngineShape(hw.tensor_parallel) for iid, hw in resolved.items()}
+    problems.extend(transfer_pair_problems(kv, shapes, pairs=pairs, kv_heads=kv_heads))
 
 
 def _check_shared_devices(config: FleetConfig, problems: list[str]) -> None:
